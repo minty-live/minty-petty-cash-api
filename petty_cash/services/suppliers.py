@@ -9,8 +9,9 @@ Xero too (owner's decisions doc C5, 2026-11-19); with no live connection the sup
 company's own row (no Xero id - publish puts it in Xero, C1); live, Xero's contact of that name is
 linked from the stored copies, else searched in Xero, before one is made there. A supplier the
 company deleted is that one brought back (onboarding-api's chart rule): its archived row active
-again, or Xero's archived contact of the name linked as it stands - Minty never restores anything
-in Xero (C4); offline, one still linked to Xero waits for a reconnect.
+again, or Xero's archived contact of the name linked as it stands - the add writes nothing to
+Xero; the first publish that uses it restores it there (owner, 2026-12-02); offline, one still
+linked to Xero waits for a reconnect.
 """
 
 from __future__ import annotations
@@ -79,8 +80,8 @@ def _brought_back(entity: Entity, name: str, offline: bool) -> XeroContactSync |
                   key=lambda c: not c.xero_contact_id)
     if gone:
         row = gone[0]
-        # Minty never restores anything in the customer's Xero (owner's decisions doc C4,
-        # 2026-11-19): the row comes back here; if Xero still has it archived, publish asks
+        # the row comes back here; if Xero still has it archived, the publish that uses it
+        # restores it there (owner, 2026-12-02)
         XeroContactSync.objects.filter(id=row.id).update(record_status="active")
         row.record_status = "active"
         logger.info("Supplier %s brought back for company %s", row.id, entity.id)
@@ -93,7 +94,7 @@ def _brought_back(entity: Entity, name: str, offline: bool) -> XeroContactSync |
                  .exclude(status="ACTIVE") if names.same_name(c.name, name) and c.xero_guid not in held), None)
     if copy is None:
         return None
-    # linked as it stands, not restored (C4): publish asks about an archived one
+    # linked as it stands: the publish that uses it restores it in Xero (owner, 2026-12-02)
     row = XeroContactSync.objects.create(entity_id=entity.id, xero_contact_id=copy.xero_guid,
                                          xero_org_id=entity.xero_org_id, name=copy.name[:MAX_NAME],
                                          xero_contact_link_id=copy.id)

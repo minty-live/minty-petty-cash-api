@@ -424,8 +424,8 @@ def _archived(shop, name, xero_id=None):
 
 
 def test_a_deleted_supplier_comes_back_in_minty_and_nothing_is_restored_in_xero(client, connected, http):
-    """Minty never restores anything in the customer's Xero (owner's decisions doc C4, 2026-11-19):
-    the row comes back in Minty; if Xero still has it archived, publish asks."""
+    """The add writes nothing to Xero: the row comes back in Minty; if Xero still has it archived,
+    the publish that uses it restores it there (owner, 2026-12-02)."""
     gone = _archived(connected, "Corner Bakery", "con-old")
 
     resp = _post(client, connected, {"name": "corner bakery"})
@@ -444,7 +444,7 @@ def test_xeros_archived_contact_of_that_name_is_linked_as_it_stands_never_a_twin
     resp = _post(client, connected, {"name": "Corner Bakery"})
 
     assert resp.status_code == 201 and resp.json()["id"] == "con-old"
-    assert [s for s in http.sent if s["url"] == CONTACTS_URL] == []  # not restored (C4)
+    assert [s for s in http.sent if s["url"] == CONTACTS_URL] == []  # restored at publish, not here
     assert XeroContact.objects.get(xero_guid="con-old").status == "ARCHIVED"
 
 

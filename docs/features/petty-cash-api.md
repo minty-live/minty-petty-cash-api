@@ -235,20 +235,25 @@ until then they were asked of Flask's `POST /api/internal/xero/publish-reasons`.
   while the report is still failed; older attempts are listed unchecked). The report list no
   longer does.
 
-## A contact archived in Xero; an account gone from Xero (the owner's decisions doc C4, A3, 2026-11-19)
+## An archived contact; an account gone from Xero (C4 and A3, 2026-11-19; contacts restored, owner 2026-12-02)
 
-- **Before a publish starts** (`services/publish.archived_in_xero`), every contact the day sends that is
-  linked to Xero is asked of Xero (`GET /Contacts/{id}`): one Xero merged into another follows it - relinked
-  through accounts-api (`xero/contacts.relink`; merged into the Minty contact already holding the kept one)
-  with no prompt; one archived with no merge refuses the start with 409 `{error: "<Name> is archived in
-  Xero. Restore it in Xero, or map it to another contact now.", archived_contacts: [{id, name}]}` - nothing
-  sent. Xero not answering: 503. Minty never restores anything in Xero: "+ Add" brings a deleted supplier
-  back in Minty only and links Xero's archived contact of the name as it stands.
-- **"Map it now"**: `GET /xero/contacts` (the company's active Xero contacts) and
-  `POST /contacts/{id}/xero-link {xero_contact_id}` (accounts-api's relink, reason `user`), both
-  `REPORT_PUBLISH`. A Xero contact another Minty contact already has is refused with accounts-api's
-  sentence (409; matching never merges - the person merges the two in Settings first, the user
-  2026-11-25).
+- **Before a publish starts** (`services/publish.restore_archived`), every contact the day sends (each
+  expense line's supplier, and daily closing's contacts of the steps with an amount) that is archived is
+  restored, and the publish goes on - the owner's final rule (2026-12-02), replacing C4's "restore it in
+  Xero, or map it to another contact now" question, its 409 `archived_contacts` and the "map it now"
+  routes (`GET /xero/contacts`, `POST /contacts/{id}/xero-link` - gone, 404):
+  - **archived in Minty** (`record_status`, not merged): active again. Another active contact of the
+    company with its name (case, spaces and punctuation ignored) refuses the start, nothing changed:
+    409 "<Name> is archived and another contact has its name. Merge them in Settings, then publish.";
+  - **archived in Xero** (asked live, `GET /Contacts/{id}`; the sync copies only active contacts): one
+    Xero merged into another follows it, relinked through accounts-api (`xero/contacts.relink`) with no
+    prompt, as before; otherwise it is set ACTIVE in Xero (`xero/contacts.set_contact_status`,
+    `POST /Contacts/{id}` `ContactStatus`) and its stored copy with it. Xero's refusal: 409 "Xero wouldn't
+    restore <Name>: <Xero's sentence>"; Xero not answering: 503. Xero is asked and written first, so a
+    refusal leaves Minty's rows as they were.
+  - The 202 carries `restored_contacts: [{id, name}]` (A to Z; empty when none); the web says each one.
+- **"+ Add"** still writes nothing to Xero: it brings a deleted supplier back in Minty and links Xero's
+  archived contact of the name as it stands; the first publish that uses it restores it there.
 - **An account gone from Xero (A3)**: `stale_matches`' sentence is the doc's - "<name> (<code>) is archived
   in Xero. Please check it in Xero, then map this account to the one you want to use (Settings, under
   General), and publish again."

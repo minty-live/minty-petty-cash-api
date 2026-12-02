@@ -35,37 +35,6 @@
         ]
       }
     },
-    "/api/petty-cash/v1/companies/{entity_id}/contacts/{contact_id}/xero-link": {
-      "post": {
-        "description": "``{xero_contact_id}``: the Minty contact now uses that Xero contact (one of the company's\nactive copies; accounts-api's relink, the one implementation). One another Minty contact already\nhas is refused with accounts-api's sentence (409) - matching never merges, the person merges the two\nin Settings first (the user, 2026-11-25). Minty never restores anything in Xero.",
-        "operationId": "petty_cash_routes_report_map_contact",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "contact_id",
-            "required": true,
-            "schema": {
-              "title": "Contact Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK"
-          }
-        },
-        "security": [
-          {
-            "PettyCashBearerAuth": []
-          }
-        ],
-        "summary": "Map Contact",
-        "tags": [
-          "Report"
-        ]
-      }
-    },
     "/api/petty-cash/v1/companies/{entity_id}/deposit-correction": {
       "post": {
         "operationId": "petty_cash_routes_home_deposit_correction",
@@ -1133,27 +1102,6 @@
         "summary": "Add Supplier",
         "tags": [
           "Expenses"
-        ]
-      }
-    },
-    "/api/petty-cash/v1/companies/{entity_id}/xero/contacts": {
-      "get": {
-        "description": "The contacts the company's Xero has (the stored active copies), A to Z - what a contact\narchived in Xero can be mapped to at publish. ``REPORT_PUBLISH``: the person publishing maps.",
-        "operationId": "petty_cash_routes_report_xero_contacts",
-        "parameters": [],
-        "responses": {
-          "200": {
-            "description": "OK"
-          }
-        },
-        "security": [
-          {
-            "PettyCashBearerAuth": []
-          }
-        ],
-        "summary": "Xero Contacts",
-        "tags": [
-          "Report"
         ]
       }
     },

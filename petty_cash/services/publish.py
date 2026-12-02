@@ -50,6 +50,7 @@ from minty_db.models import (
     ReportExpense,
     ReportHistory,
     XeroAccount,
+    XeroContact,
     XeroContactSync,
 )
 from minty_shared import logctx
@@ -68,8 +69,10 @@ STARTED = "Publishing to Xero. This can take a few minutes."
 ALREADY = "Publishing already in progress. Please wait..."
 DRAFT = "This report is still a draft. Submit the day before publishing it."
 RECONNECT = "I've lost access to your Xero account. Mind reconnecting it in Settings?"
-#: A contact archived in Xero, with no merge to follow (owner's decisions doc C4, 2026-11-19).
-ARCHIVED_IN_XERO = "{name} is archived in Xero. Restore it in Xero, or map it to another contact now."
+#: An archived contact the publish would restore, but another active contact has its name.
+NAME_TAKEN = "{name} is archived and another contact has its name. Merge them in Settings, then publish."
+#: Xero refused to set an archived contact ACTIVE again; Xero's own sentence follows.
+XERO_WONT_RESTORE = "Xero wouldn't restore {name}: {reason}"
 XERO_UNANSWERED = "Xero didn't answer just now. Mind trying again in a moment?"
 NO_TOKEN_SERVICE = "I couldn't reach Xero to start the publish. Try again in a moment."
 INCOMPLETE = "Xero settings incomplete. Please configure entity settings first."
@@ -87,9 +90,6 @@ STALE_ACCOUNT = ("{name} ({code}) isn't matched to your Xero organisation. Match
 #: The owner's decisions doc A3 (2026-11-19): an account Xero archived or removed is mapped again.
 ARCHIVED_ACCOUNT = ("{name} ({code}) is archived in Xero. Please check it in Xero, then map this account to the one you want to "
                     "use (Settings, under General), and publish again.")
-#: A Petty Cash contact the day needs that Xero archived (2026-11-17): every publish of that step fails.
-ARCHIVED_CONTACT = ("{name}, your {label}, is archived in Xero. Restore it in Xero or choose another in Settings, "
-                    "under Petty Cash Settings, then publish again.")
 #: The organisation's base currency isn't the company's (2026-11-24): nothing is sent.
 CURRENCY_MISMATCH = ("Xero uses {xero} for {org}, but this company uses {minty} in Minty, so nothing was sent. "
                      "Disconnect Xero in Settings, change the company's currency to {xero}, then connect again.")
@@ -100,7 +100,7 @@ ACCOUNT_TIMEOUT = (5, 15)
 
 class PublishRefused(Exception):
     """A publish that can't start: the sentence, the status, whether Xero must be connected again,
-    and anything else the answer carries (``extra``: the archived contacts to map, C4)."""
+    and anything else the answer carries (``extra``)."""
 
     def __init__(self, message: str, status: int, *, reconnect: bool = False, extra: dict | None = None):
         super().__init__(message)
@@ -167,8 +167,6 @@ def stale_matches(entity: Entity, report: Report, access_token: str | None = Non
         elif copies and copies[account.xero_account_id] != "ACTIVE" and not (
                 access_token and _restored_in_xero(entity.id, org, access_token, account)):
             out.append(ARCHIVED_ACCOUNT.format(**named))
-    if row is not None:
-        out += _archived_contacts(row, report)
     if out:
         logger.info("Publish: report %s refused - %s stale match(es) for organisation %s", report.id, len(out), org)
     return out
@@ -185,17 +183,40 @@ def _contacts_sent(entity: Entity, report: Report) -> list[XeroContactSync]:
     return list(XeroContactSync.objects.filter(id__in=ids).order_by("name"))
 
 
-def archived_in_xero(entity: Entity, report: Report, access_token: str, org: str) -> list[dict]:
-    """The day's contacts Xero has archived (owner's decisions doc C4, 2026-11-19), asked of Xero
-    before anything is sent. One Xero merged into another follows it - relinked through
-    accounts-api, merged into the Minty contact already holding the kept one - with no prompt; one
-    archived with no merge comes back ``{id, name}`` for the person to restore in Xero or map now.
-    Minty never restores anything in Xero. Raises ``PublishRefused`` when Xero or accounts-api
-    can't be asked."""
-    from petty_cash.xero.contacts import RelinkRefused, XeroContactUnavailable, in_xero, relink
+def restore_archived(entity: Entity, report: Report, access_token: str, org: str) -> list[dict]:
+    """The day's archived contacts, restored before anything is sent (the owner's final rule,
+    2026-12-02, replacing C4's question): ``[{id, name}]`` of each one restored, A to Z.
 
-    left = []
-    for contact in _contacts_sent(entity, report):
+    - Archived in Minty (``record_status``, not merged): active again. If another active contact of
+      the company has its name, nothing is changed and the publish is refused (``NAME_TAKEN``).
+    - Archived in Xero (asked live; the sync copies only active contacts): merged into another ->
+      followed through accounts-api's relink, as before; otherwise set ACTIVE in Xero, and the stored
+      copy with it. Xero's refusal -> 409 with its sentence; Xero or accounts-api not answering -> 503.
+
+    Xero is asked and written first, so a refusal leaves Minty's rows as they were."""
+    from minty_shared import names
+
+    from petty_cash.services.expenses import org_scope
+    from petty_cash.xero.contacts import (
+        RelinkRefused,
+        XeroContactRefused,
+        XeroContactUnavailable,
+        in_xero,
+        relink,
+        set_contact_status,
+    )
+
+    contacts = _contacts_sent(entity, report)
+    in_minty = [c for c in contacts if c.record_status == "archived" and c.merged_into_id is None]
+    if in_minty:
+        active = list(XeroContactSync.objects.filter(entity_id=entity.id, record_status="active",
+                                                     merged_into__isnull=True).filter(org_scope(entity.id))
+                      .values_list("name", flat=True))
+        taken = [c for c in in_minty if any(names.same_name(c.name, other) for other in active)]
+        if taken:
+            raise PublishRefused("\n".join(NAME_TAKEN.format(name=c.name) for c in taken), 409)
+    restored = {c.id: c for c in in_minty}
+    for contact in contacts:
         if not contact.xero_contact_id:
             continue  # not in Xero yet: found or made at publish (C1)
         try:
@@ -211,9 +232,25 @@ def archived_in_xero(entity: Entity, report: Report, access_token: str, org: str
             except RelinkRefused as refused:
                 raise PublishRefused(refused.message, refused.status) from None
             logger.info("Publish: contact %s followed Xero's merge into %s", contact.id, target)
+            restored.pop(contact.id, None)
             continue
-        left.append({"id": str(contact.id), "name": contact.name})
-    return left
+        try:
+            set_contact_status(access_token, org, contact.xero_contact_id, "ACTIVE")
+        except XeroContactRefused as refused:
+            reason = refused.message.strip()
+            raise PublishRefused(XERO_WONT_RESTORE.format(
+                name=contact.name, reason=reason if reason.endswith((".", "!", "?")) else f"{reason}."), 409) from None
+        except XeroContactUnavailable:
+            raise PublishRefused(XERO_UNANSWERED, 503) from None
+        XeroContact.objects.filter(entity_id=entity.id, xero_org_id=org, xero_guid=contact.xero_contact_id).update(
+            status="ACTIVE")
+        logger.info("Publish: contact %s (%s) restored in Xero", contact.id, contact.xero_contact_id)
+        restored[contact.id] = contact
+    if in_minty:
+        XeroContactSync.objects.filter(id__in=[c.id for c in in_minty if c.id in restored]).update(
+            record_status="active")
+        logger.info("Publish: %s contact(s) archived in Minty restored for report %s", len(in_minty), report.id)
+    return [{"id": str(c.id), "name": c.name} for c in sorted(restored.values(), key=lambda c: c.name.lower())]
 
 
 def _needed_contacts(row: EntityPettycashSettings, report: Report) -> list[tuple]:
@@ -227,15 +264,6 @@ def _needed_contacts(row: EntityPettycashSettings, report: Report) -> list[tuple
     if report.discrepancy_amount and report.discrepancy_type in ("over", "short"):
         needed.append((row.discrepancy_contact_id, "Discrepancy contact"))
     return needed
-
-
-def _archived_contacts(row: EntityPettycashSettings, report: Report) -> list[str]:
-    """The Petty Cash contacts THIS day sends to Xero that the sync found archived (``record_status``),
-    one sentence each, by the name Settings gives the field (``_needed_contacts``)."""
-    needed = _needed_contacts(row, report)
-    archived = dict(XeroContactSync.objects.filter(id__in=[cid for cid, _ in needed if cid],
-                                                   record_status="archived").values_list("id", "name"))
-    return [ARCHIVED_CONTACT.format(name=archived[cid], label=label) for cid, label in needed if cid in archived]
 
 
 def currency_mismatch(entity_id, access_token: str, org: str) -> str | None:
@@ -336,10 +364,7 @@ def start_publish(entity_id, report: Report, person) -> dict:
     stale = stale_matches(entity, report, token.access_token)
     if stale:
         raise PublishRefused("\n".join(stale), 409)
-    archived = archived_in_xero(entity, report, token.access_token, str(token.xero_org_id))
-    if archived:
-        raise PublishRefused("\n".join(ARCHIVED_IN_XERO.format(name=c["name"]) for c in archived), 409,
-                             extra={"archived_contacts": archived})
+    restored = restore_archived(entity, report, token.access_token, str(token.xero_org_id))
 
     try:
         with transaction.atomic():
@@ -361,7 +386,7 @@ def start_publish(entity_id, report: Report, person) -> dict:
         _unstick(report.id)
         raise
     logger.info("Publish: started for report %s", report.id)
-    return {"publishing_status": "publishing", "message": STARTED}
+    return {"publishing_status": "publishing", "message": STARTED, "restored_contacts": restored}
 
 
 def _unstick(report_id) -> None:

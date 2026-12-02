@@ -91,6 +91,47 @@ def make_supplier(access_token: str, org, name: str) -> dict:
     return contacts[0]
 
 
+class XeroContactRefused(Exception):
+    """Xero answered a contact write with a refusal it explained (its validation message)."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
+def _xero_reason(response) -> str:
+    """Xero's own sentence from a refusal: its validation messages, else its ``Message``/``Detail``."""
+    try:
+        body = response.json() or {}
+    except ValueError:
+        return ""
+    found = [ve.get("Message") for el in body.get("Elements") or [] for ve in el.get("ValidationErrors") or []
+             if ve.get("Message")]
+    return " ".join(found) or str(body.get("Message") or body.get("Detail") or "")
+
+
+def set_contact_status(access_token: str, org, guid: str, status: str) -> None:
+    """Xero's contact ``guid`` set ``ACTIVE`` or ``ARCHIVED`` (``POST /Contacts/{id}``). The owner's
+    final rule (2026-12-02): a publish restores an archived contact it uses. Raises
+    ``XeroContactRefused`` with Xero's sentence when Xero refuses with one, else
+    ``XeroContactUnavailable`` (logged)."""
+    try:
+        response = requests.post(f"{settings.XERO_API_BASE_URL}/Contacts/{guid}", headers=_headers(access_token, org),
+                                 json={"Contacts": [{"ContactID": guid, "ContactStatus": status}]}, timeout=TIMEOUT)
+    except requests.RequestException as exc:
+        logger.error("Xero unreachable setting contact %s %s: %s", guid, status, exc)
+        raise XeroContactUnavailable from None
+    if response.status_code in (200, 201):
+        logger.info("Contact %s set %s in Xero", guid, status)
+        return
+    logger.error("Xero refused setting contact %s %s: %s %s", guid, status, response.status_code,
+                 (response.text or "")[:300])
+    reason = _xero_reason(response) if response.status_code == 400 else ""
+    if reason:
+        raise XeroContactRefused(reason)
+    raise XeroContactUnavailable(response.status_code)
+
+
 def found_or_made(access_token: str, org, name: str) -> dict:
     """Xero's contact of ``name``, else a new supplier there. Raises ``XeroContactUnavailable``."""
     return find_by_name(access_token, org, name) or make_supplier(access_token, org, name)
@@ -168,7 +209,7 @@ def ensure_contact(run, contact_id: str, name: str | None) -> str | None:
     return new_id
 
 
-# ---- a contact Xero archived (owner's decisions doc C4, 2026-11-19) ---------------------------------
+# ---- a contact Xero archived (C4, 2026-11-19; restored at publish, owner 2026-12-02) ----------------
 
 #: accounts-api's relink - its own scope (``xero/views.internal_contact_relink``).
 RELINK_SCOPE = "xero-contact-relink"
