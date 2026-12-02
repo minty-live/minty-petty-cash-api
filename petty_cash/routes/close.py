@@ -26,7 +26,7 @@ from petty_cash.money import cents, out
 from petty_cash.routes._input import BAD_DATE, json_body, query_day, require_edit
 from petty_cash.services.cash import expected_cash
 from petty_cash.services.report_actions import was_published
-from petty_cash.services.report_page import report_facts
+from petty_cash.services.report_page import report_facts, updated_after_publish
 from petty_cash.services.reports import (
     actual_cash_total,
     currency_code,
@@ -189,7 +189,9 @@ def report_outcome(request, report_id: str):
         "xero": {"publishing_status": facts["publishing_status"], "published_at": _iso(facts["published_at"]),
                  "xero_integrated": bool(report.xero_integrated),
                  # it has been to Xero, even if changed since: a publish warns (report_actions)
-                 "was_published": was_published(report)},
+                 "was_published": was_published(report),
+                 # changed since it went to Xero: the page says so (owner, 2026-12-01)
+                 "updated_after_publish": updated_after_publish(report)},
         "can_publish": has_permission(request.auth_user, Permission.REPORT_PUBLISH, entity_id)
         and not minty_on_its_own(entity_id),  # Xero optional: nowhere to publish to
         "is_today": report.transaction_date == today(),

@@ -215,7 +215,9 @@ def test_the_reason_is_saved_and_the_report_leaves_xero(client, shop, day):
     assert resp.status_code == 200, resp.json()
     body = resp.json()
     assert body["cash"]["difference"]["reason"] == "recounted"
-    assert body["status_label"] == "Submitted"  # out of Xero until it is published again
+    # out of Xero until it is published again, and it says so (owner, 2026-12-01)
+    assert (body["status_label"], body["status_tone"]) == ("Updated", "warning")
+    assert body["updated_after_publish"] is True
     row = _row(report)
     assert (row.discrepancy_reason, row.status, row.xero_integrated) == ("recounted", "submitted", False)
     assert row.publishing_status == "completed"  # kept: a republish warns about duplicates

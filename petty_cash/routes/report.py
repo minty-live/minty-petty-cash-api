@@ -68,7 +68,12 @@ from petty_cash.services.report_edits import (
     edit_withdrawal,
     may_edit_details,
 )
-from petty_cash.services.report_page import cash_summary, report_facts, report_status
+from petty_cash.services.report_page import (
+    cash_summary,
+    report_facts,
+    report_status,
+    updated_after_publish,
+)
 from petty_cash.services.reports import currency_code, is_stale_draft, previous_report
 from petty_cash.services.sales import cash_sales_from_detail, report_methods, sales_groups
 from petty_cash.services.share import ShareRefused, create_share_link
@@ -161,6 +166,8 @@ def report_payload(request, report: Report) -> dict:
         "publishing_status": facts["publishing_status"],
         "xero_integrated": bool(report.xero_integrated),
         "was_published": was_published(report),
+        # changed since it went to Xero: the app says so and warns before a publish (2026-12-01)
+        "updated_after_publish": updated_after_publish(report),
         # a delete can find its entries in Xero and take them out (else they stay there; 2026-11-17)
         "xero_removable": bool(publish_record.load_record(report.id, publish_record.current_org(entity_id))["objects"]),
         "kpis": figures["kpis"],
@@ -361,6 +368,8 @@ def publishing_status(request, report_id: str):
         "status_tone": tone,
         "xero_integrated": bool(report.xero_integrated),
         "was_published": was_published(report),
+        # changed since it went to Xero: the app says so and warns before a publish (2026-12-01)
+        "updated_after_publish": updated_after_publish(report),
         "published_at": _iso(hk(report.published_at)),
         "reasons": [{"text": r["text"], "resolved": bool(r["resolved"])} for r in reasons],
     }

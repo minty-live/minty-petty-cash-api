@@ -163,7 +163,27 @@ def test_a_report_in_xero_says_so(client, shop, notes):
     body = _get(client, shop, report.id).json()
 
     assert (body["status_label"], body["status_tone"]) == ("Published to Xero", "success")
-    assert body["was_published"] is True
+    assert body["was_published"] is True and body["updated_after_publish"] is False
+
+
+def test_a_report_edited_after_a_publish_says_it_was_updated(client, shop, notes):
+    """An edit after a publish takes the report out of Xero but keeps ``publishing_status`` (owner,
+    2026-12-01): it reads "Updated" until it is published again."""
+    report = _submitted(client, shop, notes)
+    _set(report, xero_integrated=False, publishing_status="completed")
+
+    body = _get(client, shop, report.id).json()
+
+    assert (body["status_label"], body["status_tone"]) == ("Updated", "warning")
+    assert body["was_published"] is True and body["updated_after_publish"] is True
+
+
+def test_a_report_never_published_was_not_updated_after_one(client, shop, notes):
+    report = _submitted(client, shop, notes)
+
+    body = _get(client, shop, report.id).json()
+
+    assert body["status_label"] == "Submitted" and body["updated_after_publish"] is False
 
 
 @pytest.mark.parametrize("publishing, label, tone", [
@@ -176,6 +196,7 @@ def test_a_publish_under_way_or_failed_says_so(client, shop, notes, publishing, 
     body = _get(client, shop, report.id).json()
 
     assert (body["status_label"], body["status_tone"]) == (label, tone) and body["was_published"] is True
+    assert body["updated_after_publish"] is False  # a failed publish keeps its own pill
 
 
 def test_a_method_switched_off_since_still_shows_its_amount(client, shop, notes):

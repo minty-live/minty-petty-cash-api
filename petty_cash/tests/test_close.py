@@ -174,6 +174,9 @@ def test_a_report_resubmitted_after_xero_is_no_longer_marked_published(client, s
 
     row = _row(report)
     assert row.xero_integrated is False and row.publishing_status == PublishStatus.COMPLETED
+    # the Submitted page says it changed since the publish, and a publish warns (owner, 2026-12-01)
+    xero = _outcome(client, shop, report.id).json()["xero"]
+    assert (xero["was_published"], xero["updated_after_publish"], xero["xero_integrated"]) == (True, True, False)
 
 
 def test_the_stock_drops_other_currencies_rows(client, shop, notes):
@@ -315,7 +318,7 @@ def test_the_outcome_says_what_was_counted_and_what_happens_next(client, shop, n
     assert body["cash_counted"] == 50
     assert body["difference"] == {"amount": -5, "kind": "short", "has_reason": True}
     assert body["xero"] == {"publishing_status": "unpublished", "published_at": None, "xero_integrated": False,
-                            "was_published": False}
+                            "was_published": False, "updated_after_publish": False}
     assert body["next_day"] == (D3 + timedelta(days=1)).isoformat() and body["is_today"] is False
     assert body["company_name"] == "Acme Shop" and body["submitted_by"] == "Olive Owner"
     assert body["submitted_at"].endswith("+08:00")  # Hong Kong time, as Flask's outcome page

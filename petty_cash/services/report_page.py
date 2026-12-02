@@ -59,9 +59,18 @@ def report_facts(report: Report) -> dict:
     }
 
 
+def updated_after_publish(report: Report) -> bool:
+    """A submitted report changed since it was published: an edit (Edit Details, or a reopen and a
+    new submit) clears ``xero_integrated`` and keeps ``publishing_status`` "completed", so Xero holds
+    an older copy until it is published again (owner, 2026-12-01). A failed publish is not this."""
+    return (str(report.status or "submitted") != "draft" and not report.xero_integrated
+            and report.publishing_status == "completed")
+
+
 def report_status(report: Report) -> tuple[str, str]:
     """The Status pill, ``(label, tone)`` - Flask's ``daily_closing.report_status``. "Published" is
-    ``xero_integrated``: an edit after publishing clears it and the report reads Submitted again."""
+    ``xero_integrated``: an edit after publishing clears it and the report reads "Updated" (owner,
+    2026-12-01; Flask's read Submitted again)."""
     if str(report.status or "submitted") == "draft":
         return "Draft", "neutral"
     if report.xero_integrated:
@@ -70,6 +79,8 @@ def report_status(report: Report) -> tuple[str, str]:
         return "Publish failed", "danger"
     if report.publishing_status == "publishing":
         return "Publishing to Xero", "info"
+    if updated_after_publish(report):
+        return "Updated", "warning"
     return "Submitted", "info"
 
 

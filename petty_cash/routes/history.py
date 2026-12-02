@@ -43,7 +43,7 @@ from petty_cash.services import petty_cash_report_csv, report_csv
 from petty_cash.services.history import STATUS_FILTERS, report_history
 from petty_cash.services.publish_reasons import publish_history
 from petty_cash.services.report_actions import was_published
-from petty_cash.services.report_page import report_status
+from petty_cash.services.report_page import report_status, updated_after_publish
 from petty_cash.services.reports import currency_code, last_submitted
 from petty_cash.services.xero_settings import minty_on_its_own
 from petty_cash.xero.publish_record import current_org, recorded_reports
@@ -127,6 +127,8 @@ def history(request):
             "publishing_status": str(report.publishing_status) if report.publishing_status is not None else None,
             # it has been to Xero, even if edited since: the delete warns (as GET /reports/{id})
             "was_published": was_published(report),
+            # changed since it went to Xero (its badge says so): a publish warns (owner, 2026-12-01)
+            "updated_after_publish": updated_after_publish(report),
             "xero_removable": str(report.id) in removable,  # a delete takes its entries out of Xero
             "permissions": {
                 "edit": latest and not draft and may_edit(report),

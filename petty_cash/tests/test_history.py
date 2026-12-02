@@ -94,6 +94,25 @@ def test_one_page_newest_first_with_what_may_be_done(client, shop, flask):
         "can_publish": True, "currency_code": "HKD"}
 
 
+def test_a_row_edited_after_a_publish_says_it_was_updated(client, shop, flask):
+    """Owner, 2026-12-01: the badge says the report changed since it went to Xero; the row's
+    ``updated_after_publish`` lets the app warn before it is published again."""
+    edited = _older(shop, days_back=0, xero_integrated=False, publishing_status="completed")
+    published = _older(shop, days_back=1, xero_integrated=True, publishing_status="completed")
+    failed = _older(shop, days_back=2, publishing_status="failed")
+    never = _older(shop, days_back=3)
+
+    rows = {r["id"]: r for r in _get(client, shop).json()["reports"]}
+
+    assert {i: (r["status_label"], r["status_tone"], r["was_published"], r["updated_after_publish"])
+            for i, r in rows.items()} == {
+        str(edited.id): ("Updated", "warning", True, True),
+        str(published.id): ("Published to Xero", "success", True, False),
+        str(failed.id): ("Publish failed", "danger", True, False),
+        str(never.id): ("Submitted", "info", False, False),
+    }
+
+
 def test_the_list_carries_no_publish_reasons_and_asks_nobody(client, shop, flask, monkeypatch):
     """A failed publish's issues are the report's History (``GET /reports/{id}/history``, H1
     2026-11-19): the list no longer re-checks them (it asked Xero per failed row on every load)."""
