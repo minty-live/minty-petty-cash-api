@@ -2,9 +2,11 @@
 
     python manage.py ai_policy                                   # the policy, and the top companies' use
     python manage.py ai_policy --entity <id>                     # one company: its grants, its last reads
-    python manage.py ai_policy --grant <id> --tokens 50000 [--reads 10] [--days 90] [--note "pilot"]
-    python manage.py ai_policy --set-default-grant '{"tokens": 280000, "days": 30}'   # the AI trial; 'null': none
-    python manage.py ai_policy --set-cycle-tokens 280000                  # each billing period's; 'null': none
+    python manage.py ai_policy --grant <id> --hkd 20 [--days 90] [--note "pilot"]       # HKD credits
+    python manage.py ai_policy --grant <id> --tokens 50000 [--reads 10] [--days 90]     # a top-up
+    python manage.py ai_policy --set-cycle-hkd 20          # HKD per module trial and billing period; null: none
+    python manage.py ai_policy --set-hkd-per-usd 7.8455    # a read's USD cost to the HKD it is charged
+    python manage.py ai_policy --set-user-reads-per-minute 10   # one person's reads a minute; null: no cap
     python manage.py ai_policy --set-models gemini-3.8-flash gemini-3.1-pro-preview
     python manage.py ai_policy --set-models gemini-3.8-flash --no-backup
     python manage.py ai_policy --set-price gemini-3.8-flash 0.75 3.75 0.075 --set-models gemini-3.8-flash
@@ -14,9 +16,11 @@
 
 minty-db's ``ai_policy`` row and ``ai_grant`` rows (owner, 2026-11-18) are shared by Petty Cash and
 Payment Request, and both services read them on every read: a change here takes effect on the next
-read, no restart. A company reads against its grants: ``default_grant`` is its 30-day AI trial
-(once, from its first module subscription), ``cycle_tokens`` one grant per billing period after it
-(the user, 2026-11-27; prorated like billing), and ``--grant`` gives it another by hand (a top-up). The readers' switches and their timeout, token budget, thinking level and largest document
+read, no restart. A company reads against its grants, in HKD (the user, 2026-12-02): ``cycle_hkd`` is
+one grant for its module trial and one each billing period while it pays (prorated like billing),
+never billed; ``--grant`` gives it more by hand - HKD credits (``--hkd``) or a top-up in tokens or
+reads. A read is charged its cost in HKD (``hkd_per_usd`` x its USD cost). The readers' switches
+and their timeout, token budget, thinking level and largest document
 are in the same row (owner, 2026-11-20; they were each service's environment). There is no region:
 every read is on Vertex AI's global endpoint (owner, 2026-11-23). Each model's price (USD per 1M
 tokens - input, output, cached input; the user, 2026-11-24) is ``model_prices``: a model is named
@@ -37,7 +41,7 @@ from minty_shared.django import ai_allowance
 
 
 class Command(BaseCommand):
-    help = ("Show or change the AI readers' models, switches, limits, default grant and caps (ai_policy), "
+    help = ("Show or change the AI readers' models, switches, limits, HKD allowance and caps (ai_policy), "
             "and give grants.")
 
     def add_arguments(self, parser):
@@ -46,10 +50,12 @@ class Command(BaseCommand):
         parser.add_argument("--no-backup", action="store_true", help="with --set-models: no backup model")
         parser.add_argument("--set-price", nargs=4, action="append", metavar=("MODEL", "INPUT", "OUTPUT", "CACHED"),
                             help="a model's Vertex AI price in USD per 1M tokens: input, output, cached input")
-        parser.add_argument("--set-default-grant", metavar="JSON",
-                            help='the AI trial every company gets, e.g. \'{"tokens": 280000, "days": 30}\', or null')
-        parser.add_argument("--set-cycle-tokens", metavar="N",
-                            help="the tokens a company gets each billing period after its trial, or null")
+        parser.add_argument("--set-cycle-hkd", metavar="HKD",
+                            help="the HKD a company gets for its module trial and each billing period, or null")
+        parser.add_argument("--set-hkd-per-usd", metavar="RATE",
+                            help="HKD per USD: a read's USD cost to the HKD it is charged")
+        parser.add_argument("--set-user-reads-per-minute", metavar="N",
+                            help="one person's reads a minute, receipts and invoices together, or null")
         parser.add_argument("--set-rules", metavar="JSON",
                             help='extra caps over every company, e.g. \'[{"reads": 20, "period_days": 1}]\'')
         parser.add_argument("--receipt-reader", choices=("on", "off"), help="Petty Cash's receipt reader")
@@ -58,7 +64,9 @@ class Command(BaseCommand):
         parser.add_argument("--max-output-tokens", type=int, help="the reply's budget, thinking included (256-65536)")
         parser.add_argument("--thinking-level", help="minimal, low, medium or high")
         parser.add_argument("--max-file-mb", type=int, help="the largest document read (1-20 MB)")
-        parser.add_argument("--grant", metavar="ENTITY_ID", help="give this company a grant (with --tokens/--reads)")
+        parser.add_argument("--grant", metavar="ENTITY_ID",
+                            help="give this company a grant: --hkd (credits), or --tokens/--reads (a top-up)")
+        parser.add_argument("--hkd", help="with --grant: the HKD credits it gives")
         parser.add_argument("--tokens", type=int, help="with --grant: the tokens it gives")
         parser.add_argument("--reads", type=int, help="with --grant: the reads it gives")
         parser.add_argument("--days", type=int, help="with --grant: it expires after this many days")
@@ -68,8 +76,9 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         row = AiPolicy.objects.filter(id=1).first()
-        changing = (options["set_models"] or options["set_rules"] or options["set_default_grant"] is not None
-                    or options["set_cycle_tokens"] is not None or options["set_price"]
+        changing = (options["set_models"] or options["set_rules"] or options["set_cycle_hkd"] is not None
+                    or options["set_hkd_per_usd"] is not None or options["set_user_reads_per_minute"] is not None
+                    or options["set_price"]
                     or bool(_settings_given(options)))
         if changing:
             if row is None:
@@ -82,7 +91,8 @@ class Command(BaseCommand):
 
     def _change(self, row: AiPolicy, options) -> None:
         primary, backup = row.primary_model, row.backup_model
-        rules, default_grant, cycle_tokens = row.limit_rules, row.default_grant, row.cycle_tokens
+        rules, cycle_hkd, hkd_per_usd = row.limit_rules, row.cycle_hkd, row.hkd_per_usd
+        per_minute = row.user_reads_per_minute
         if options["set_models"]:
             if len(options["set_models"]) > 2:
                 raise CommandError("Give at most two models: the primary, then the backup.")
@@ -93,10 +103,14 @@ class Command(BaseCommand):
                 backup = None
         if options["set_rules"]:
             rules = _json(options["set_rules"], "--set-rules")
-        if options["set_default_grant"] is not None:
-            default_grant = _json(options["set_default_grant"], "--set-default-grant")
-        if options["set_cycle_tokens"] is not None:
-            cycle_tokens = _json(options["set_cycle_tokens"], "--set-cycle-tokens")
+        if options["set_cycle_hkd"] is not None:
+            given = options["set_cycle_hkd"].strip()
+            cycle_hkd = None if given.lower() == "null" else given
+        if options["set_hkd_per_usd"] is not None:
+            hkd_per_usd = options["set_hkd_per_usd"]
+        if options["set_user_reads_per_minute"] is not None:
+            given = options["set_user_reads_per_minute"].strip()
+            per_minute = None if given.lower() == "null" else _json(given, "--set-user-reads-per-minute")
         settings = {key: getattr(row, key) for key in ai_allowance.SETTING_FIELDS} | _settings_given(options)
         prices = dict(row.model_prices or {})
         for model, *numbers in options["set_price"] or []:
@@ -109,14 +123,16 @@ class Command(BaseCommand):
                 raise CommandError(f"Not changed: {model} is not a model of an approved provider "
                                    f"({', '.join(sorted(ai.APPROVED_PROVIDERS))}).")
         try:
-            policy = ai_allowance.parse_policy(primary, backup, rules, default_grant, settings, prices, cycle_tokens)
+            policy = ai_allowance.parse_policy(primary, backup, rules, settings, prices, cycle_hkd,
+                                               hkd_per_usd=hkd_per_usd, user_reads_per_minute=per_minute)
         except ai_allowance.PolicyError as exc:
             raise CommandError(f"Not changed: {exc}") from None
         if backup and backup == primary:
             raise CommandError("Not changed: the backup must be a different model from the primary.")
         AiPolicy.objects.filter(id=1).update(primary_model=policy.primary_model, backup_model=policy.backup_model,
-                                             limit_rules=rules, default_grant=default_grant,
-                                             cycle_tokens=policy.cycle_tokens, model_prices=prices,
+                                             limit_rules=rules, cycle_hkd=policy.cycle_hkd,
+                                             hkd_per_usd=policy.hkd_per_usd,
+                                             user_reads_per_minute=policy.user_reads_per_minute, model_prices=prices,
                                              updated_by=options["by"], **settings)
         self.stdout.write(self.style.SUCCESS("ai_policy changed - it applies from the next read."))
 
@@ -124,7 +140,7 @@ class Command(BaseCommand):
         entity = Entity.objects.filter(id=options["grant"]).first()
         if entity is None:
             raise CommandError(f"No company {options['grant']}.")
-        raw = {k: options[k] for k in ("tokens", "reads", "days") if options[k] is not None}
+        raw = {k: options[k] for k in ("hkd", "tokens", "reads", "days") if options[k] is not None}
         try:
             spec = ai_allowance.parse_grant(raw, "--grant")
         except ai_allowance.PolicyError as exc:
@@ -147,8 +163,11 @@ class Command(BaseCommand):
         for model, price in policy.prices:
             self.stdout.write(f"price         : {model} USD {price.input} in / {price.output} out / "
                               f"{price.cached_input} cached in, per 1M tokens")
-        self.stdout.write(f"trial grant   : {json.dumps(_spec(policy.default_grant))}")
-        self.stdout.write(f"period grant  : {json.dumps(policy.cycle_tokens)} tokens")
+        period = "none" if policy.cycle_hkd is None else f"HKD {policy.cycle_hkd}"
+        self.stdout.write(f"trial/period  : {period} (a module trial's, then each billing period's)")
+        self.stdout.write(f"rate          : HKD {policy.hkd_per_usd} per USD")
+        per_person = policy.user_reads_per_minute
+        self.stdout.write(f"per person    : {'no cap' if per_person is None else f'{per_person} reads a minute'}")
         self.stdout.write(f"extra caps    : {json.dumps([_rule(r) for r in policy.rules])}")
         if entity_id:
             allowance = ai_allowance.status(entity_id, policy)
@@ -156,7 +175,8 @@ class Command(BaseCommand):
             for g in ai_allowance.grants_of(entity_id):
                 caps = ", ".join(
                     f"{used}/{total} {what}"
-                    for what, used, total in (("tokens", g.tokens_used, g.tokens_total),
+                    for what, used, total in (("HKD", g.hkd_used, g.hkd_total),
+                                              ("tokens", g.tokens_used, g.tokens_total),
                                               ("reads", g.reads_used, g.reads_total))
                     if total is not None
                 )
@@ -164,7 +184,8 @@ class Command(BaseCommand):
                 self.stdout.write(f"  grant {g.id} ({g.source}): {caps}{expiry}")
             for read in AiRead.objects.filter(entity_id=entity_id).order_by("-created_at")[:20]:
                 self.stdout.write(f"  {read.created_at:%Y-%m-%d %H:%M} {read.module:<15} {read.status:<7} "
-                                  f"{read.attempts or '-'} tokens={read.tokens_in + read.tokens_out + read.tokens_thought}")
+                                  f"{read.attempts or '-'} tokens={read.tokens_in + read.tokens_out + read.tokens_thought} "
+                                  f"HKD={'-' if read.cost_hkd is None else read.cost_hkd}")
             return
         top = (AiRead.objects.values("entity_id")
                .annotate(reads=Count("id", filter=Q(status="ok")), failed=Count("id", filter=Q(status="failed")),
@@ -203,9 +224,3 @@ def _json(text: str, flag: str):
 def _rule(rule: ai_allowance.Rule) -> dict:
     return {k: v for k, v in (("reads", rule.reads), ("tokens", rule.tokens), ("period_days", rule.period_days))
             if v is not None}
-
-
-def _spec(spec: ai_allowance.GrantSpec | None) -> dict | None:
-    if spec is None:
-        return None
-    return {k: v for k, v in (("tokens", spec.tokens), ("reads", spec.reads), ("days", spec.days)) if v is not None}

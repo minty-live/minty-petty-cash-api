@@ -219,8 +219,13 @@ def _read_receipt(entity_id, user_id, data: bytes, mime: str, report_date: date 
         return _no_read(ai.REASON_NO_CONTEXT, entity_id, policy)
     read_id, allowance = ai_allowance.reserve(entity_id, user_id, ai_allowance.MODULE_PETTY_CASH, policy)
     if read_id is None:
-        logger.info("receipt reader: allowance used up entity=%s", entity_id)
-        return {"suggestions": None, "reason": ai.REASON_LIMIT_REACHED,
+        # the person's own speed limit (the user, 2026-12-02: 10 a minute), else the company's allowance
+        if allowance.rate_limited:
+            logger.info("receipt reader: rate limited user=%s entity=%s", user_id, entity_id)
+        else:
+            logger.info("receipt reader: allowance used up entity=%s", entity_id)
+        reason = ai.REASON_RATE_LIMITED if allowance.rate_limited else ai.REASON_LIMIT_REACHED
+        return {"suggestions": None, "reason": reason,
                 "reader": {"enabled": True, **allowance.as_dict()}}
     result = ai.Extraction(reason=ai.REASON_PROVIDER_ERROR)
     try:
@@ -236,7 +241,7 @@ def _read_receipt(entity_id, user_id, data: bytes, mime: str, report_date: date 
                          choices={"account_id": aliases.account_ids})
     finally:
         # Even if something here raised, the reserved read is closed (failed, so never counted).
-        ai_allowance.finish(read_id, result)
+        ai_allowance.finish(read_id, result, policy)
     ai.log_read(config, result, entity_id=entity_id, user_id=user_id)
     answer = result.answer()
     # what the file may be instead of a receipt (the user, 2026-11-24): a warning beside whatever

@@ -196,7 +196,7 @@ def test_the_page_says_whether_the_receipt_reader_is_on(client, shop, lists, ai_
     _draft(shop)
     if switch is None:
         AiPolicy.objects.filter(id=1).delete()
-        AiPolicy.objects.create(id=1, primary_model="gemini-3.8-flash", default_grant={"tokens": 10000},
+        AiPolicy.objects.create(id=1, primary_model="gemini-3.8-flash", cycle_hkd=Decimal("0.10"),
                                 limit_rules=[], invoice_reader_on=True, model_prices=MODEL_PRICES)
     else:
         AiPolicy.objects.filter(id=1).update(receipt_reader_on=switch)
@@ -208,7 +208,9 @@ def test_the_page_says_whether_the_receipt_reader_is_on(client, shop, lists, ai_
     if enabled:
         # first_read_at: the signed-in person has never read (sizes the reading cat, 2026-11-26)
         expected = {"enabled": True, "reads_used": None, "reads_limit": None, "reads_left": None,
-                    "percent_left": 100, "blocked": False, "resumes_at": None, "first_read_at": None}
+                    "percent_left": 100, "hkd_left": "0.10", "blocked": False, "resumes_at": None,
+                    "rate_limited": False,
+                    "first_read_at": None}
     assert resp.json()["reader"] == expected
 
 

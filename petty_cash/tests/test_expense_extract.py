@@ -41,7 +41,7 @@ from petty_cash.tests.conftest import WEB, headers, make_entity, make_user, url
 from petty_cash.tests.test_expenses import JPEG, PNG, lists  # noqa: F401 - the lists fixture
 
 # Every test runs on the shop with its lists (test_expenses.lists): two suppliers, one account on,
-# and the shop on its Petty Cash trial, so its AI trial runs (the user, 2026-11-27).
+# and the shop on its Petty Cash trial, so the trial's HKD allowance runs (the user, 2026-12-02).
 pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures("lists", "on_trial")]
 
 
@@ -128,6 +128,9 @@ def _policy(**changes):
 
 #: One read with the stand-in model: 5,000 in + 300 out + 400 thinking.
 READ_TOKENS = 5700
+#: ...on gemini-3.8-flash: USD 0.00375 + 0.002625 = 0.006375, x 7.8455 = HKD 0.050015 (the user,
+#: 2026-12-02: a grant is charged a read's cost in HKD).
+READ_HKD = Decimal("0.050015")
 
 
 def _extract(client, shop, user=None, *, receipt=PNG, name="slip.jpg", files=None):
@@ -150,10 +153,11 @@ def test_a_receipt_is_read_against_the_company_s_own_lists(client, shop, model):
     assert resp["Access-Control-Allow-Origin"] == WEB and resp["Cache-Control"] == "no-store"
     body = resp.json()
     assert body["reason"] is None
-    # the first read gave the company its one-time grant (10,000 tokens) and used 5,700 of it
+    # the first read gave the company its trial's grant (HKD 0.10 here) and used HKD 0.050015 of it
     first = AiRead.objects.get(entity_id=shop.entity.id, status="ok").created_at.isoformat()
     assert body["reader"] == {"enabled": True, "reads_used": None, "reads_limit": None, "reads_left": None,
-                              "percent_left": 43, "blocked": False, "resumes_at": None,
+                              "percent_left": 50, "hkd_left": "0.049985", "blocked": False, "resumes_at": None,
+                              "rate_limited": False,
                               "first_read_at": first}
     s = body["suggestions"]
     # no confidence is asked (owner, 2026-11-20): every value is filled and marked to check
@@ -359,7 +363,7 @@ def test_the_same_name_in_the_list_is_that_supplier_however_it_is_typed(client, 
 def test_the_name_as_printed_comes_with_the_chosen_supplier(client, shop, model):
     """The user, 2026-11-23: the page shows the receipt's name beside a "similar" pick ("滬江 -> Wu
     Kong") so a wrong one is easy to spot."""
-    _policy(default_grant={"tokens": 100000})  # three reads
+    _policy(cycle_hkd=Decimal("1.00"))  # about twenty reads
     s, _ = _read(client, shop, model, supplier_name="  ABC   Supplies (Central) ")
     assert (s["supplier"]["contact_id"], s["supplier"]["read_name"]) == ("con-0001", "ABC Supplies (Central)")
     s, _ = _read(client, shop, model, supplier_contact_id="", supplier_name="Caspita")
@@ -369,7 +373,7 @@ def test_the_name_as_printed_comes_with_the_chosen_supplier(client, shop, model)
 
 
 def test_an_unmatched_supplier_name_is_offered_capped(client, shop, model):
-    _policy(default_grant={"tokens": 100000})  # three reads
+    _policy(cycle_hkd=Decimal("1.00"))  # about twenty reads
     s, _ = _read(client, shop, model, supplier_contact_id="", supplier_name="Caspita Restaurant")
     assert (s["supplier"]["applied"], s["supplier"]["detected_name"]) == (False, "Caspita Restaurant")
     s, _ = _read(client, shop, model, supplier_contact_id="", supplier_name="z" * 400)
@@ -465,7 +469,7 @@ def test_a_refused_read_still_counts(client, shop, model):
 
     body = _extract(client, shop).json()
 
-    assert body["reason"] == "several_documents" and body["reader"]["percent_left"] == 43
+    assert body["reason"] == "several_documents" and body["reader"]["percent_left"] == 50
     [row] = AiRead.objects.filter(entity_id=shop.entity.id)
     assert row.status == "ok"
 
@@ -536,78 +540,92 @@ def test_the_check_command_fails_loudly_when_the_model_does_not_answer(model):
 
 
 # --- the allowance: each company's grants, shared with Payment Request (owner, 2026-11-18) ------
+# --- in HKD, with the subscription: its module trial, then each billing period (the user, 2026-12-02)
 
 
-def test_the_first_read_gives_the_ai_trial_and_a_used_up_trial_stops_reading(client, shop, model):
-    first = _extract(client, shop).json()["reader"]    # 5,700 of 10,000
-    second = _extract(client, shop).json()["reader"]   # 11,400: used up (the crossing read finishes)
+def test_the_first_read_gives_the_trial_s_hkd_and_a_used_up_one_stops_reading(client, shop, model, on_trial):
+    first = _extract(client, shop).json()["reader"]    # HKD 0.050015 of 0.10
+    second = _extract(client, shop).json()["reader"]   # 0.10003: used up (the crossing read finishes)
     refused = _extract(client, shop).json()
 
-    assert (first["percent_left"], first["blocked"]) == (43, False)
-    assert (second["percent_left"], second["blocked"], second["resumes_at"]) == (0, True, None)  # not paying
+    assert (first["percent_left"], first["hkd_left"], first["blocked"]) == (50, "0.049985", False)
+    assert (second["percent_left"], second["blocked"], second["resumes_at"]) == (0, True, None)  # not activated
     assert (refused["suggestions"], refused["reason"]) == (None, "limit_reached")
     assert len(model.requests) == 2
     [grant] = AiGrant.objects.filter(entity_id=shop.entity.id)
-    assert (grant.source, grant.tokens_total, grant.granted_by) == ("trial", 10000, "ai_policy")
-    assert AiRead.objects.filter(entity_id=shop.entity.id, grant_id=grant.id).count() == 2
-
-
-def test_the_ai_trial_runs_30_days_from_the_first_module_trial(client, shop, model, on_trial):
-    _policy(default_grant={"tokens": 280000, "days": 30})
-
-    _extract(client, shop)
-
-    [grant] = AiGrant.objects.filter(entity_id=shop.entity.id)
+    assert (grant.source, grant.hkd_total, grant.tokens_total, grant.granted_by) == (
+        "cycle", Decimal("0.10"), None, "ai_policy")
     on_trial.refresh_from_db()
-    assert grant.expires_at == on_trial.created_at + timedelta(days=30)  # not 30 days from the read
+    assert grant.expires_at == on_trial.trial_end  # it ends with the module trial
+    reads = AiRead.objects.filter(entity_id=shop.entity.id, grant_id=grant.id)
+    assert [r.cost_hkd for r in reads] == [READ_HKD, READ_HKD]
 
 
-def test_the_ai_trial_is_given_once_ever(client, shop, model):
+def test_an_activated_trial_s_used_up_grant_resumes_when_the_trial_turns_paid(client, shop, model, on_trial):
+    EntityModuleSubscription.objects.filter(id=on_trial.id).update(payer_user_id=shop.owner.id)
+    _extract(client, shop)
+    used_up = _extract(client, shop).json()["reader"]
+
+    on_trial.refresh_from_db()
+    assert used_up["blocked"] and used_up["resumes_at"] == on_trial.trial_end.isoformat()
+
+
+def test_the_trial_s_grant_is_given_once(client, shop, model):
     for _ in range(3):
         _extract(client, shop)
     assert AiGrant.objects.filter(entity_id=shop.entity.id).count() == 1
 
 
-def test_a_trial_window_already_over_gives_no_trial(client, shop, model, on_trial):
+def test_a_trial_already_over_gives_nothing(client, shop, model, on_trial):
     EntityModuleSubscription.objects.filter(id=on_trial.id).update(
-        phase="expired", created_at=timezone.now() - timedelta(days=45))
-    _policy(default_grant={"tokens": 280000, "days": 30})
+        phase="expired", created_at=timezone.now() - timedelta(days=45),
+        trial_end=timezone.now() - timedelta(days=15))
 
     assert _extract(client, shop).json()["reason"] == "limit_reached"
     assert not AiGrant.objects.exists() and model.requests == []
 
 
-# --- after the trial: one grant per billing period (the user, 2026-11-27) ----------------------
+def test_an_ai_trial_given_before_still_reads_and_is_not_given_again(client, shop, model):
+    """The user, 2026-12-02: the 2026-11-27 AI trials are left as they are; no new one is given."""
+    old = AiGrant.objects.create(entity_id=shop.entity.id, tokens_total=280000, source="trial",
+                                 expires_at=timezone.now() + timedelta(days=2), granted_by="ai_policy")
+
+    _extract(client, shop)
+
+    assert AiRead.objects.get(entity_id=shop.entity.id).grant_id == old.id  # it expires first
+    assert AiGrant.objects.filter(entity_id=shop.entity.id, source="trial").count() == 1
 
 
-def _after_trial(shop, *, days_left: int = 18):
-    """The shop's AI trial ended ``30 - days_left`` days into this billing period, and it pays."""
+# --- paying: HKD 20 each billing period, the first prorated like billing -----------------------
+
+
+def _paying_mid_period(shop):
+    """The shop pays, 20 days into its payer's period; it joined (its first charge) 2 days in."""
     now = timezone.now()
-    anchor = now - timedelta(days=60)
+    anchor = now - timedelta(days=20)
     period = period_containing(anchor, now)
-    trial_end = period.end - timedelta(days=days_left)
-    AiGrant.objects.create(entity_id=shop.entity.id, tokens_total=280000, source="trial",
-                           expires_at=min(trial_end, now - timedelta(minutes=1)), granted_by="ai_policy")
-    _paying(shop, anchor=anchor, paid_through=period.end)
-    _policy(default_grant={"tokens": 280000, "days": 30}, cycle_tokens=280000)
-    return period, min(trial_end, now - timedelta(minutes=1))
+    first_charge = anchor + timedelta(days=2)
+    _paying(shop, anchor=anchor, paid_through=period.end, first_billed=first_charge)
+    _policy(cycle_hkd=Decimal("20"))
+    return period, first_charge
 
 
-def test_after_the_trial_a_paying_company_gets_this_period_s_grant_prorated_like_billing(client, shop, model):
-    period, trial_end = _after_trial(shop)
+def test_a_paying_company_gets_this_period_s_hkd_prorated_like_billing(client, shop, model):
+    period, first_charge = _paying_mid_period(shop)
 
     body = _extract(client, shop).json()
 
     assert body["reason"] is None
     cycle = AiGrant.objects.get(entity_id=shop.entity.id, source="cycle")
-    assert cycle.tokens_total == prorate(280000, period, trial_end)
+    assert cycle.hkd_total == Decimal(prorate(2000, period, first_charge)) / 100  # whole cents
     assert (cycle.expires_at, cycle.granted_by) == (period.end, "ai_policy")
     assert AiRead.objects.get(entity_id=shop.entity.id).grant_id == cycle.id
+    assert body["reader"]["hkd_left"] == str(cycle.hkd_total - READ_HKD)
 
 
 def test_this_period_s_grant_is_given_once_and_resumes_at_the_next_period_when_used_up(client, shop, model):
-    period, _ = _after_trial(shop)
-    _policy(cycle_tokens=6000)  # one read's worth, before proration
+    period, _ = _paying_mid_period(shop)
+    _policy(cycle_hkd=Decimal("0.05"))  # less than one read, prorated or not
 
     _extract(client, shop)
     used_up = _extract(client, shop).json()
@@ -618,7 +636,7 @@ def test_this_period_s_grant_is_given_once_and_resumes_at_the_next_period_when_u
 
 
 def test_no_period_grant_once_the_subscription_has_lapsed(client, shop, model):
-    _after_trial(shop)
+    _paying_mid_period(shop)
     EntityModuleSubscription.objects.filter(entity_id=shop.entity.id).update(phase="cancelled")
 
     body = _extract(client, shop).json()
@@ -628,7 +646,7 @@ def test_no_period_grant_once_the_subscription_has_lapsed(client, shop, model):
 
 
 def test_a_past_due_company_keeps_reading_through_the_grace_only(client, shop, model):
-    _after_trial(shop)
+    _paying_mid_period(shop)
     BillingPolicy.objects.create(id=1, past_due_window_days=15)  # seed_catalogue.sql's
     PayerBillingGroup.objects.update(paid_through=timezone.now() - timedelta(days=20))
     EntityModuleSubscription.objects.filter(entity_id=shop.entity.id).update(phase="past_due")
@@ -638,22 +656,36 @@ def test_a_past_due_company_keeps_reading_through_the_grace_only(client, shop, m
     assert _extract(client, shop).json()["reason"] is None
 
 
-def test_the_grant_that_expires_soonest_is_charged_first_and_a_top_up_carries_over(client, shop, model):
-    _policy(default_grant={"tokens": 280000, "days": 30})
+def test_the_trial_s_grant_is_charged_before_credits_and_top_ups(client, shop, model):
     top_up = ai_allowance.give_grant(shop.entity.id, ai_allowance.GrantSpec(tokens=40000), granted_by="ops")
+    credit = ai_allowance.give_grant(shop.entity.id, ai_allowance.GrantSpec(hkd=Decimal("5")), granted_by="ops")
 
     _extract(client, shop)
 
-    [trial] = AiGrant.objects.filter(entity_id=shop.entity.id, source="trial")
-    assert AiRead.objects.get(entity_id=shop.entity.id).grant_id == trial.id  # not the older top-up
-    assert not AiRead.objects.filter(grant_id=top_up).exists()
+    [trial] = AiGrant.objects.filter(entity_id=shop.entity.id, source="cycle")
+    assert AiRead.objects.get(entity_id=shop.entity.id).grant_id == trial.id  # it ends soonest
+    assert not AiRead.objects.filter(grant_id__in=[top_up, credit]).exists()
+
+
+def test_hkd_credits_let_a_used_up_company_read_again_and_carry_over(client, shop, model):
+    _extract(client, shop)
+    _extract(client, shop)
+    credit = ai_allowance.give_grant(shop.entity.id, ai_allowance.GrantSpec(hkd=Decimal("1")), granted_by="ops",
+                                     note="pilot")
+
+    body = _extract(client, shop).json()
+
+    assert body["reason"] is None and body["reader"]["hkd_left"] == str(Decimal("1.00") - READ_HKD)
+    row = AiGrant.objects.get(id=credit)
+    assert (row.source, row.hkd_total, row.expires_at, row.note) == ("credit", Decimal("1.00"), None, "pilot")
+    assert AiRead.objects.filter(grant_id=credit).count() == 1
 
 
 @pytest.mark.django_db(transaction=True)
 def test_two_services_reading_at_once_give_one_period_grant(shop, ai_policy, on_trial):
     if connection.vendor != "postgresql":
         pytest.skip("the advisory lock is Postgres's; SQLite serialises writers itself")
-    _after_trial(shop)
+    _paying_mid_period(shop)
     policy = ai_allowance.load_policy()
     results, start = [], threading.Barrier(2)
 
@@ -685,8 +717,8 @@ def test_a_top_up_lets_a_used_up_company_read_again_and_is_charged_next(client, 
     assert AiRead.objects.filter(grant_id=top_up).count() == 1  # charged to the top-up, not the spent grant
 
 
-def test_no_default_grant_means_only_grants_given_by_hand(client, shop, model):
-    _policy(default_grant=None)
+def test_no_cycle_hkd_means_only_grants_given_by_hand(client, shop, model):
+    _policy(cycle_hkd=None)
 
     refused = _extract(client, shop).json()
     assert refused["reason"] == "limit_reached" and refused["reader"]["percent_left"] == 0
@@ -698,7 +730,7 @@ def test_no_default_grant_means_only_grants_given_by_hand(client, shop, model):
 
 
 def test_an_expired_grant_no_longer_counts(client, shop, model):
-    _policy(default_grant=None)
+    _policy(cycle_hkd=None)
     grant = ai_allowance.give_grant(shop.entity.id, ai_allowance.GrantSpec(tokens=50000, days=30))
     AiGrant.objects.filter(id=grant).update(expires_at=timezone.now() - timedelta(minutes=1))
 
@@ -723,11 +755,11 @@ def test_nothing_usable_is_still_a_read(client, shop, model):
 
     body = _extract(client, shop).json()
 
-    assert body["reason"] == "no_usable_field" and body["reader"]["percent_left"] == 43
+    assert body["reason"] == "no_usable_field" and body["reader"]["percent_left"] == 50
 
 
 def test_payment_request_reads_use_the_same_grants(client, shop, model):
-    _policy(default_grant=None)  # this grant alone
+    _policy(cycle_hkd=None)  # this grant alone
     grant = ai_allowance.give_grant(shop.entity.id, ai_allowance.GrantSpec(tokens=10000))
     AiRead.objects.create(entity_id=shop.entity.id, grant_id=grant, module="payment_request", status="ok",
                           tokens_in=9000, tokens_out=500)
@@ -742,7 +774,7 @@ def test_another_company_s_grants_and_reads_are_its_own(client, shop, model):
     used = ai_allowance.give_grant(other.id, ai_allowance.GrantSpec(tokens=100))
     AiRead.objects.create(entity_id=other.id, grant_id=used, module="petty_cash", status="ok", tokens_in=500)
 
-    assert _extract(client, shop).json()["reader"]["percent_left"] == 43
+    assert _extract(client, shop).json()["reader"]["percent_left"] == 50
 
 
 def test_the_backup_answers_when_the_primary_fails_and_the_row_says_so(client, shop, model, caplog):
@@ -764,7 +796,7 @@ def test_the_backup_answers_when_the_primary_fails_and_the_row_says_so(client, s
 
 
 def test_a_model_change_takes_effect_on_the_next_read(client, shop, model):
-    _policy(default_grant={"tokens": 100000})
+    _policy(cycle_hkd=Decimal("1.00"))
     _extract(client, shop)
     _policy(primary_model="gemini-3.1-pro-preview")
     _extract(client, shop)
@@ -773,7 +805,7 @@ def test_a_model_change_takes_effect_on_the_next_read(client, shop, model):
 
 
 def test_an_extra_daily_cap_pauses_reading_until_the_window_moves(client, shop, model):
-    _policy(default_grant={"tokens": 100000}, limit_rules=[{"reads": 1, "period_days": 1}])
+    _policy(cycle_hkd=Decimal("1.00"), limit_rules=[{"reads": 1, "period_days": 1}])
 
     first = _extract(client, shop).json()["reader"]
     paused = _extract(client, shop).json()
@@ -784,7 +816,7 @@ def test_an_extra_daily_cap_pauses_reading_until_the_window_moves(client, shop, 
 
 
 def test_a_read_outside_a_cap_s_window_no_longer_counts(client, shop, model):
-    _policy(default_grant={"tokens": 100000}, limit_rules=[{"reads": 1, "period_days": 30}])
+    _policy(cycle_hkd=Decimal("1.00"), limit_rules=[{"reads": 1, "period_days": 30}])
     old = AiRead.objects.create(entity_id=shop.entity.id, module="petty_cash", status="ok")
     AiRead.objects.filter(id=old.id).update(created_at=timezone.now() - timedelta(days=31))
 
@@ -792,7 +824,7 @@ def test_a_read_outside_a_cap_s_window_no_longer_counts(client, shop, model):
 
 
 def test_a_read_left_pending_by_a_crash_stops_holding_a_place(client, shop, model):
-    _policy(default_grant=None)
+    _policy(cycle_hkd=None)
     grant = ai_allowance.give_grant(shop.entity.id, ai_allowance.GrantSpec(reads=1))
     stale = AiRead.objects.create(entity_id=shop.entity.id, grant_id=grant, module="payment_request",
                                   status="pending")
@@ -810,7 +842,7 @@ def test_no_policy_turns_reading_off_loudly(client, shop, model, caplog):
     assert model.requests == [] and "ai_policy has no row" in caplog.text
 
 
-@pytest.mark.parametrize("change", [{"limit_rules": [{"reads": "ten"}]}, {"default_grant": {"credits": 5}}])
+@pytest.mark.parametrize("change", [{"limit_rules": [{"reads": "ten"}]}, {"limit_rules": [{"period_days": 30}]}])
 def test_a_policy_that_does_not_parse_turns_reading_off_loudly(client, shop, model, caplog, change):
     _policy(**change)
 
@@ -823,7 +855,8 @@ def test_two_reads_with_room_for_one_let_exactly_one_through(shop, ai_policy):
     """The per-company lock: both services reserve under one Postgres advisory lock per company."""
     if connection.vendor != "postgresql":
         pytest.skip("the advisory lock is Postgres's; SQLite serialises writers itself")
-    AiPolicy.objects.filter(id=1).update(default_grant={"reads": 1})
+    AiPolicy.objects.filter(id=1).update(cycle_hkd=None)
+    ai_allowance.give_grant(shop.entity.id, ai_allowance.GrantSpec(reads=1))
     policy = ai_allowance.load_policy()
     results, start = [], threading.Barrier(2)
 
@@ -842,41 +875,43 @@ def test_two_reads_with_room_for_one_let_exactly_one_through(shop, ai_policy):
 
     assert sorted(r is None for r in results) == [False, True]
     assert AiRead.objects.filter(entity_id=shop.entity.id).count() == 1
-    assert AiGrant.objects.filter(entity_id=shop.entity.id).count() == 1  # the trial given once
+    assert AiGrant.objects.filter(entity_id=shop.entity.id).count() == 1  # the trial's grant never given: no cycle_hkd
 
 
 # --- the operator's command ---------------------------------------------------------------------
 
 
-def test_the_policy_command_changes_models_default_grant_and_caps_after_checking_them(ai_policy, capsys):
+def test_the_policy_command_changes_models_hkd_allowance_and_caps_after_checking_them(ai_policy, capsys):
     from django.core.management import call_command
 
     call_command("ai_policy", "--set-models", "gemini-3.5-flash-lite", "gemini-3.8-flash",
-                 "--set-default-grant", '{"tokens": 50000, "days": 90}',
-                 "--set-rules", '[{"reads": 20, "period_days": 1}]', "--by", "ops")
+                 "--set-cycle-hkd", "20", "--set-rules", '[{"reads": 20, "period_days": 1}]', "--by", "ops")
 
     ai_policy.refresh_from_db()
     assert (ai_policy.primary_model, ai_policy.backup_model) == ("gemini-3.5-flash-lite", "gemini-3.8-flash")
-    assert ai_policy.default_grant == {"tokens": 50000, "days": 90}
+    assert ai_policy.cycle_hkd == Decimal("20.00")
     assert ai_policy.limit_rules == [{"reads": 20, "period_days": 1}]
     assert ai_policy.updated_by == "ops"
     out = capsys.readouterr().out
     assert "models        : gemini-3.5-flash-lite -> gemini-3.8-flash" in out
-    assert 'trial grant   : {"tokens": 50000, "days": 90}' in out
+    assert "trial/period  : HKD 20.00 (a module trial's, then each billing period's)" in out
 
 
-def test_the_policy_command_sets_each_period_s_tokens_or_none(ai_policy, capsys):
+def test_the_policy_command_sets_the_hkd_allowance_and_rate_or_none(ai_policy, capsys):
+    """The user, 2026-12-02: HKD 20 with the subscription; a read's USD cost at hkd_per_usd."""
     from django.core.management import CommandError, call_command
 
-    call_command("ai_policy", "--set-cycle-tokens", "280000", "--by", "ops")
+    call_command("ai_policy", "--set-cycle-hkd", "25.50", "--set-hkd-per-usd", "7.8", "--by", "ops")
     ai_policy.refresh_from_db()
-    assert ai_policy.cycle_tokens == 280000
-    assert "period grant  : 280000 tokens" in capsys.readouterr().out
-    with pytest.raises(CommandError, match="cycle_tokens must be a whole number"):
-        call_command("ai_policy", "--set-cycle-tokens", "0")
-    call_command("ai_policy", "--set-cycle-tokens", "null")
+    assert (ai_policy.cycle_hkd, ai_policy.hkd_per_usd) == (Decimal("25.50"), Decimal("7.8000"))
+    assert "rate          : HKD 7.8000 per USD" in capsys.readouterr().out
+    with pytest.raises(CommandError, match="cycle_hkd must be more than 0"):
+        call_command("ai_policy", "--set-cycle-hkd", "0")
+    with pytest.raises(CommandError, match="hkd_per_usd must be a rate above 0"):
+        call_command("ai_policy", "--set-hkd-per-usd", "-1")
+    call_command("ai_policy", "--set-cycle-hkd", "null")
     ai_policy.refresh_from_db()
-    assert ai_policy.cycle_tokens is None
+    assert ai_policy.cycle_hkd is None and ai_policy.hkd_per_usd == Decimal("7.8000")
 
 
 def test_the_policy_command_sets_a_price_and_names_a_model_only_with_one(ai_policy, capsys):
@@ -908,13 +943,17 @@ def test_a_read_s_cost_comes_from_the_policy_s_price(client, shop, model):
     assert read.estimated_cost == Decimal("0.012000")  # (5000 * 1 + 700 * 10) / 1M
 
 
-def test_the_policy_command_can_turn_the_automatic_grant_off(ai_policy):
-    from django.core.management import call_command
+def test_a_read_s_cost_is_kept_in_hkd_at_the_policy_s_rate(client, shop, model):
+    """The user, 2026-12-02: the grant is charged the read's cost in HKD, fixed when it finishes."""
+    _policy(hkd_per_usd=Decimal("8"))
 
-    call_command("ai_policy", "--set-default-grant", "null")
+    _extract(client, shop)
 
-    ai_policy.refresh_from_db()
-    assert ai_policy.default_grant is None
+    [read] = AiRead.objects.filter(entity_id=shop.entity.id)
+    assert (read.estimated_cost, read.cost_hkd) == (Decimal("0.006375"), Decimal("0.051000"))
+    _policy(hkd_per_usd=Decimal("7"))  # a later rate never alters it
+    read.refresh_from_db()
+    assert read.cost_hkd == Decimal("0.051000")
 
 
 def test_the_policy_command_gives_a_company_a_grant(ai_policy, shop, capsys):
@@ -930,10 +969,24 @@ def test_the_policy_command_gives_a_company_a_grant(ai_policy, shop, capsys):
     assert "Grant given to Acme Shop" in out and "0/50000 tokens" in out
 
 
+def test_the_policy_command_gives_a_company_hkd_credits(ai_policy, shop, capsys):
+    from django.core.management import CommandError, call_command
+
+    call_command("ai_policy", "--grant", str(shop.entity.id), "--hkd", "20", "--by", "ops")
+
+    [grant] = AiGrant.objects.filter(entity_id=shop.entity.id)
+    assert (grant.hkd_total, grant.tokens_total, grant.source, grant.expires_at) == (
+        Decimal("20.00"), None, "credit", None)
+    assert "0/20.00 HKD" in capsys.readouterr().out
+    with pytest.raises(CommandError, match="not both"):
+        call_command("ai_policy", "--grant", str(shop.entity.id), "--hkd", "5", "--tokens", "100")
+
+
 @pytest.mark.parametrize("args, says", [
     (["--set-rules", '[{"reads": "ten"}]'], "whole number"),
     (["--set-rules", "not json"], "not JSON"),
-    (["--set-default-grant", '{"days": 30}'], "gives nothing"),
+    (["--set-cycle-hkd", "1.005"], "whole cents"),
+    (["--set-hkd-per-usd", "free"], "hkd_per_usd"),
     (["--set-models", "openai:gpt-6.1-terra"], "approved provider"),
     (["--set-models", "gemini-3.8-flash", "gemini-3.8-flash"], "different model"),
     (["--timeout-s", "200"], "at most 120"),
@@ -949,7 +1002,7 @@ def test_the_policy_command_refuses_a_change_that_would_break_reading(ai_policy,
     with pytest.raises(CommandError, match=says):
         call_command("ai_policy", *args)
     ai_policy.refresh_from_db()
-    assert (ai_policy.primary_model, ai_policy.default_grant) == ("gemini-3.8-flash", {"tokens": 10000})
+    assert (ai_policy.primary_model, ai_policy.cycle_hkd) == ("gemini-3.8-flash", Decimal("0.10"))
     assert (ai_policy.timeout_s, ai_policy.max_output_tokens, ai_policy.thinking_level) == (25, 4096, "low")
 
 
@@ -966,7 +1019,7 @@ def test_the_policy_command_sets_the_readers_switches_and_limits(ai_policy, caps
     assert (ai_policy.receipt_reader_on, ai_policy.invoice_reader_on) == (False, True)
     assert (ai_policy.timeout_s, ai_policy.max_output_tokens) == (40, 6000)
     assert (ai_policy.thinking_level, ai_policy.max_file_mb, ai_policy.updated_by) == ("medium", 8, "ops")
-    assert ai_policy.primary_model == "gemini-3.8-flash" and ai_policy.default_grant == {"tokens": 10000}
+    assert ai_policy.primary_model == "gemini-3.8-flash" and ai_policy.cycle_hkd == Decimal("0.10")
     out = capsys.readouterr().out
     assert "readers       : receipt off, invoice on" in out
     assert "limits        : timeout 40 s, 6000 output tokens, thinking medium, files up to 8 MB" in out
@@ -979,3 +1032,97 @@ def test_the_policy_command_refuses_a_grant_of_nothing(ai_policy, shop):
     with pytest.raises(CommandError, match="gives nothing"):
         call_command("ai_policy", "--grant", str(shop.entity.id), "--days", "30")
     assert not AiGrant.objects.exists()
+
+
+# --- one person's speed limit (the user, 2026-12-02: 10 reads a minute, every company) ----------
+
+
+def _answered(entity_id, user_id, n, *, module="petty_cash", status="ok", ago=timedelta(seconds=5)):
+    """``n`` reads this person started ``ago`` (answered unless ``status`` says otherwise)."""
+    for _ in range(n):
+        row = AiRead.objects.create(entity_id=entity_id, user_id=user_id, module=module, status=status)
+        AiRead.objects.filter(id=row.id).update(created_at=timezone.now() - ago)
+
+
+def test_an_eleventh_read_in_a_minute_is_refused_counting_invoices_and_other_companies(client, shop, model):
+    other = make_entity(shop.owner, name="Other Shop", currency=shop.currency)
+    _answered(shop.entity.id, shop.owner.id, 4)
+    _answered(shop.entity.id, shop.owner.id, 3, module="payment_request")  # invoices count too
+    _answered(other.id, shop.owner.id, 3)  # and every company's
+
+    body = _extract(client, shop).json()
+
+    assert (body["suggestions"], body["reason"]) == (None, "rate_limited")
+    assert body["reader"]["rate_limited"] is True and body["reader"]["resumes_at"] is not None
+    assert model.requests == [] and AiRead.objects.filter(status="pending").count() == 0
+    assert not AiGrant.objects.filter(entity_id=shop.entity.id).exists()  # nothing given either
+
+
+def test_failed_and_older_reads_do_not_count_toward_the_speed_limit(client, shop, model):
+    _answered(shop.entity.id, shop.owner.id, 10, status="failed")
+    _answered(shop.entity.id, shop.owner.id, 10, ago=timedelta(seconds=61))
+    _answered(shop.entity.id, shop.owner.id, 9)
+
+    body = _extract(client, shop).json()
+
+    assert body["reason"] is None and body["reader"]["rate_limited"] is False
+    assert len(model.requests) == 1
+
+
+def test_a_read_in_flight_holds_a_place(client, shop, model):
+    _answered(shop.entity.id, shop.owner.id, 10, status="pending")
+    assert _extract(client, shop).json()["reason"] == "rate_limited"
+
+
+def test_no_speed_limit_when_the_policy_says_none(client, shop, model):
+    _policy(user_reads_per_minute=None)
+    _answered(shop.entity.id, shop.owner.id, 30)
+    assert _extract(client, shop).json()["reason"] is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_two_reads_at_the_limit_in_two_companies_let_exactly_one_through(shop, ai_policy, on_trial):
+    """The person's lock is taken before each company's, so two services can't both pass the
+    tenth place."""
+    if connection.vendor != "postgresql":
+        pytest.skip("the advisory lock is Postgres's; SQLite serialises writers itself")
+    other = make_entity(shop.owner, name="Other Shop", currency=shop.currency)
+    for company in (shop.entity.id, other.id):
+        ai_allowance.give_grant(company, ai_allowance.GrantSpec(tokens=100000))
+    _answered(shop.entity.id, shop.owner.id, 9)
+    policy = ai_allowance.load_policy()
+    results, start = [], threading.Barrier(2)
+
+    def reserve(company, module):
+        start.wait()
+        try:
+            results.append(ai_allowance.reserve(company, shop.owner.id, module, policy))
+        finally:
+            connections.close_all()
+
+    threads = [threading.Thread(target=reserve, args=a)
+               for a in ((shop.entity.id, "petty_cash"), (other.id, "payment_request"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sorted(r[0] is None for r in results) == [False, True]
+    assert [r[1].rate_limited for r in results if r[0] is None] == [True]
+
+
+def test_the_policy_command_sets_the_speed_limit_or_none(ai_policy, capsys):
+    from django.core.management import CommandError, call_command
+
+    ai_policy.refresh_from_db()
+    assert ai_policy.user_reads_per_minute == 10  # the column's default
+    call_command("ai_policy", "--set-user-reads-per-minute", "20", "--by", "ops")
+    ai_policy.refresh_from_db()
+    assert ai_policy.user_reads_per_minute == 20
+    assert "per person    : 20 reads a minute" in capsys.readouterr().out
+    with pytest.raises(CommandError, match="user_reads_per_minute must be a whole number"):
+        call_command("ai_policy", "--set-user-reads-per-minute", "0")
+    call_command("ai_policy", "--set-user-reads-per-minute", "null")
+    ai_policy.refresh_from_db()
+    assert ai_policy.user_reads_per_minute is None
+    assert "per person    : no cap" in capsys.readouterr().out
