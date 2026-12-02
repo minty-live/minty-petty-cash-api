@@ -50,6 +50,12 @@ def register_exception_handlers(api):
         # and it was not confirmed in the last 5 minutes - the request is refused, nobody is signed out
         return api.create_response(request, {"error": str(exc)}, status=503)
 
+    @api.exception_handler(tokens.TermsOwedError)
+    def on_terms_owed(request, exc):
+        # minty-shared v0.30 (the T&C rework, 2026-12-02, fail closed): the person still owes
+        # Minty's Terms, or accounts-api did not say they don't - the app shows the acceptance panel
+        return api.create_response(request, tokens.terms_owed_body(), status=403)
+
     @api.exception_handler(Refused)
     def on_refused(request, exc: Refused):
         if exc.status >= 500:
