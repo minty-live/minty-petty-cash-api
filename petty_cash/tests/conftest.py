@@ -181,9 +181,9 @@ def on_trial(shop) -> EntityModuleSubscription:
 def ai_policy(db) -> AiPolicy:
     """minty-db's one ``ai_policy`` row (seed_catalogue.sql writes it in a real database): one
     model, no backup, HKD 0.10 per module trial and billing period (two stand-in reads; HKD 20
-    live, the user 2026-12-02), no extra caps, and
+    live, the user 2026-12-02), and
     the receipt reader on with the columns' own limits (owner, 2026-11-20: the switch is the row's,
     not the environment's). A test changes it as an operator would."""
     return AiPolicy.objects.create(id=1, primary_model="gemini-3.8-flash", backup_model=None,
-                                   cycle_hkd=Decimal("0.10"), limit_rules=[], receipt_reader_on=True,
+                                   cycle_hkd=Decimal("0.10"), receipt_reader_on=True,
                                    model_prices=MODEL_PRICES)

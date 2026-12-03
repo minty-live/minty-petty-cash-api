@@ -10,7 +10,6 @@
     python manage.py ai_policy --set-models gemini-3.8-flash gemini-3.1-pro-preview
     python manage.py ai_policy --set-models gemini-3.8-flash --no-backup
     python manage.py ai_policy --set-price gemini-3.8-flash 0.75 3.75 0.075 --set-models gemini-3.8-flash
-    python manage.py ai_policy --set-rules '[{"reads": 20, "period_days": 1}]'
     python manage.py ai_policy --receipt-reader off --invoice-reader on      # the readers' switches
     python manage.py ai_policy --timeout-s 30 --max-output-tokens 6000 --thinking-level medium --max-file-mb 10
 
@@ -41,7 +40,7 @@ from minty_shared.django import ai_allowance
 
 
 class Command(BaseCommand):
-    help = ("Show or change the AI readers' models, switches, limits, HKD allowance and caps (ai_policy), "
+    help = ("Show or change the AI readers' models, switches, limits, HKD allowance and speed limit (ai_policy), "
             "and give grants.")
 
     def add_arguments(self, parser):
@@ -56,8 +55,6 @@ class Command(BaseCommand):
                             help="HKD per USD: a read's USD cost to the HKD it is charged")
         parser.add_argument("--set-user-reads-per-minute", metavar="N",
                             help="one person's reads a minute, receipts and invoices together, or null")
-        parser.add_argument("--set-rules", metavar="JSON",
-                            help='extra caps over every company, e.g. \'[{"reads": 20, "period_days": 1}]\'')
         parser.add_argument("--receipt-reader", choices=("on", "off"), help="Petty Cash's receipt reader")
         parser.add_argument("--invoice-reader", choices=("on", "off"), help="Payment Request's invoice reader")
         parser.add_argument("--timeout-s", type=int, help="each model call's limit in seconds (5-120)")
@@ -76,7 +73,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         row = AiPolicy.objects.filter(id=1).first()
-        changing = (options["set_models"] or options["set_rules"] or options["set_cycle_hkd"] is not None
+        changing = (options["set_models"] or options["set_cycle_hkd"] is not None
                     or options["set_hkd_per_usd"] is not None or options["set_user_reads_per_minute"] is not None
                     or options["set_price"]
                     or bool(_settings_given(options)))
@@ -91,7 +88,7 @@ class Command(BaseCommand):
 
     def _change(self, row: AiPolicy, options) -> None:
         primary, backup = row.primary_model, row.backup_model
-        rules, cycle_hkd, hkd_per_usd = row.limit_rules, row.cycle_hkd, row.hkd_per_usd
+        cycle_hkd, hkd_per_usd = row.cycle_hkd, row.hkd_per_usd
         per_minute = row.user_reads_per_minute
         if options["set_models"]:
             if len(options["set_models"]) > 2:
@@ -101,8 +98,6 @@ class Command(BaseCommand):
                 backup = options["set_models"][1]
             elif options["no_backup"]:
                 backup = None
-        if options["set_rules"]:
-            rules = _json(options["set_rules"], "--set-rules")
         if options["set_cycle_hkd"] is not None:
             given = options["set_cycle_hkd"].strip()
             cycle_hkd = None if given.lower() == "null" else given
@@ -123,14 +118,14 @@ class Command(BaseCommand):
                 raise CommandError(f"Not changed: {model} is not a model of an approved provider "
                                    f"({', '.join(sorted(ai.APPROVED_PROVIDERS))}).")
         try:
-            policy = ai_allowance.parse_policy(primary, backup, rules, settings, prices, cycle_hkd,
+            policy = ai_allowance.parse_policy(primary, backup, settings, prices, cycle_hkd,
                                                hkd_per_usd=hkd_per_usd, user_reads_per_minute=per_minute)
         except ai_allowance.PolicyError as exc:
             raise CommandError(f"Not changed: {exc}") from None
         if backup and backup == primary:
             raise CommandError("Not changed: the backup must be a different model from the primary.")
         AiPolicy.objects.filter(id=1).update(primary_model=policy.primary_model, backup_model=policy.backup_model,
-                                             limit_rules=rules, cycle_hkd=policy.cycle_hkd,
+                                             cycle_hkd=policy.cycle_hkd,
                                              hkd_per_usd=policy.hkd_per_usd,
                                              user_reads_per_minute=policy.user_reads_per_minute, model_prices=prices,
                                              updated_by=options["by"], **settings)
@@ -168,7 +163,6 @@ class Command(BaseCommand):
         self.stdout.write(f"rate          : HKD {policy.hkd_per_usd} per USD")
         per_person = policy.user_reads_per_minute
         self.stdout.write(f"per person    : {'no cap' if per_person is None else f'{per_person} reads a minute'}")
-        self.stdout.write(f"extra caps    : {json.dumps([_rule(r) for r in policy.rules])}")
         if entity_id:
             allowance = ai_allowance.status(entity_id, policy)
             self.stdout.write(f"entity {entity_id}: {json.dumps(allowance.as_dict())}")
@@ -220,7 +214,3 @@ def _json(text: str, flag: str):
     except json.JSONDecodeError as exc:
         raise CommandError(f"{flag} is not JSON: {exc}") from None
 
-
-def _rule(rule: ai_allowance.Rule) -> dict:
-    return {k: v for k, v in (("reads", rule.reads), ("tokens", rule.tokens), ("period_days", rule.period_days))
-            if v is not None}

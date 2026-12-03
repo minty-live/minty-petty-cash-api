@@ -197,7 +197,7 @@ def test_the_page_says_whether_the_receipt_reader_is_on(client, shop, lists, ai_
     if switch is None:
         AiPolicy.objects.filter(id=1).delete()
         AiPolicy.objects.create(id=1, primary_model="gemini-3.8-flash", cycle_hkd=Decimal("0.10"),
-                                limit_rules=[], invoice_reader_on=True, model_prices=MODEL_PRICES)
+                                invoice_reader_on=True, model_prices=MODEL_PRICES)
     else:
         AiPolicy.objects.filter(id=1).update(receipt_reader_on=switch)
 

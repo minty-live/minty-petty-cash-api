@@ -39,9 +39,9 @@ shares with minty-payment-request-api's invoice reader. The answer to the web is
   the code runs, to prove the configuration (the policy's models, which one answered).
 - `python manage.py ai_policy` - shows the policy and each company's reads; `--entity <id>` one
   company's grants and reads; `--grant <id> --tokens n [--reads n] [--days n] [--note ...]` gives a
-  grant; `--set-models PRIMARY [BACKUP]`, `--no-backup`, `--set-default-grant '<json>|null'`,
-  `--set-rules '<json>'` change the policy after checking it (an unapproved provider, an unusable
-  rule or a grant of nothing is refused).
+  grant; `--set-models PRIMARY [BACKUP]`, `--no-backup`, `--set-cycle-hkd`, `--set-hkd-per-usd`,
+  `--set-user-reads-per-minute` change the policy after checking it (an unapproved provider, an
+  unusable value or a grant of nothing is refused).
 - The screen is minty-petty-cash-web's: it marks a suggested value visibly, clears it with one tap
   and never overwrites what the person already typed.
 
@@ -86,10 +86,10 @@ minty-petty-cash-api's `python manage.py ai_policy`, never a release:
   `reader.rate_limited: true`, `resumes_at` = when the oldest leaves the minute. Failed reads don't
   count. The page shows its existing "busy" words ("Minty is busy. Please try again in a minute.",
   Try again). `manage.py ai_policy --set-user-reads-per-minute N|null`.
-- `ai_policy` (one row) also holds `primary_model`, `backup_model` and `limit_rules`, optional extra
-  caps over every company (`{"reads": n, "tokens": n, "period_days": n}`, all applying; a rolling
-  window, e.g. a daily throttle; live: none). `manage.py ai_policy --set-cycle-hkd 20` (`null` = none)
-  and `--set-hkd-per-usd 7.8455` change the allowance and the rate.
+- `ai_policy` (one row) also holds `primary_model` and `backup_model`. Each limit is a column of its
+  own (the user, 2026-12-03: `limit_rules`, the list of extra caps over every company, was dropped
+  in minty-db v0.24 with `default_grant` and `cycle_tokens`). `manage.py ai_policy --set-cycle-hkd
+  20` (`null` = none) and `--set-hkd-per-usd 7.8455` change the allowance and the rate.
 - `ai_read`: one row per read asked for - `pending`, then `ok` or `failed` - charged to one grant
   (the live one with room that expires soonest, no expiry last, so a top-up carries over), with the
   module, the model that answered, the chain tried
@@ -109,8 +109,8 @@ minty-petty-cash-api's `python manage.py ai_policy`, never a release:
   OFF, logged). Change a price with an UPDATE or `manage.py ai_policy --set-price MODEL IN OUT
   CACHED` (Petty Cash); a new model needs its price in the same change.
 - **What counts:** a grant is charged the tokens of reads a model answered (even with nothing usable
-  in them); a failed read uses none of it, though its billed tokens are recorded and count against
-  the extra caps (our cost guard). A grant is used up once its tokens reach its total - the read
+  in them); a failed read uses none of it, though its billed tokens are recorded. A grant is used up
+  once its HKD (or tokens, or reads) reach its total - the read
   that crosses it finishes. A refusal before the model is asked (switched off, file too large, no
   accounts or suppliers) uses nothing.
 - **How:** `minty_shared.django.ai_allowance` (minty-shared-py v0.7) - `reserve` under a per-company

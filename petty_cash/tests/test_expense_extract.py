@@ -804,25 +804,6 @@ def test_a_model_change_takes_effect_on_the_next_read(client, shop, model):
     assert [r["model"] for r in model.requests] == ["gemini-3.8-flash", "gemini-3.1-pro-preview"]
 
 
-def test_an_extra_daily_cap_pauses_reading_until_the_window_moves(client, shop, model):
-    _policy(cycle_hkd=Decimal("1.00"), limit_rules=[{"reads": 1, "period_days": 1}])
-
-    first = _extract(client, shop).json()["reader"]
-    paused = _extract(client, shop).json()
-
-    assert first["blocked"] is True and first["percent_left"] == 95  # the grant still has room
-    assert paused["reason"] == "limit_reached" and paused["reader"]["resumes_at"] is not None
-    assert len(model.requests) == 1
-
-
-def test_a_read_outside_a_cap_s_window_no_longer_counts(client, shop, model):
-    _policy(cycle_hkd=Decimal("1.00"), limit_rules=[{"reads": 1, "period_days": 30}])
-    old = AiRead.objects.create(entity_id=shop.entity.id, module="petty_cash", status="ok")
-    AiRead.objects.filter(id=old.id).update(created_at=timezone.now() - timedelta(days=31))
-
-    assert _extract(client, shop).json()["reason"] is None
-
-
 def test_a_read_left_pending_by_a_crash_stops_holding_a_place(client, shop, model):
     _policy(cycle_hkd=None)
     grant = ai_allowance.give_grant(shop.entity.id, ai_allowance.GrantSpec(reads=1))
@@ -842,7 +823,10 @@ def test_no_policy_turns_reading_off_loudly(client, shop, model, caplog):
     assert model.requests == [] and "ai_policy has no row" in caplog.text
 
 
-@pytest.mark.parametrize("change", [{"limit_rules": [{"reads": "ten"}]}, {"limit_rules": [{"period_days": 30}]}])
+@pytest.mark.parametrize("change", [
+    {"model_prices": {"gemini-3.8-flash": {"input": 0.75}}},  # a price missing its output and cached input
+    {"model_prices": {"gemini-3.8-flash": {"input": -1, "output": 3.75, "cached_input": 0.075}}},
+])
 def test_a_policy_that_does_not_parse_turns_reading_off_loudly(client, shop, model, caplog, change):
     _policy(**change)
 
@@ -881,16 +865,15 @@ def test_two_reads_with_room_for_one_let_exactly_one_through(shop, ai_policy):
 # --- the operator's command ---------------------------------------------------------------------
 
 
-def test_the_policy_command_changes_models_hkd_allowance_and_caps_after_checking_them(ai_policy, capsys):
+def test_the_policy_command_changes_models_and_hkd_allowance_after_checking_them(ai_policy, capsys):
     from django.core.management import call_command
 
     call_command("ai_policy", "--set-models", "gemini-3.5-flash-lite", "gemini-3.8-flash",
-                 "--set-cycle-hkd", "20", "--set-rules", '[{"reads": 20, "period_days": 1}]', "--by", "ops")
+                 "--set-cycle-hkd", "20", "--by", "ops")
 
     ai_policy.refresh_from_db()
     assert (ai_policy.primary_model, ai_policy.backup_model) == ("gemini-3.5-flash-lite", "gemini-3.8-flash")
     assert ai_policy.cycle_hkd == Decimal("20.00")
-    assert ai_policy.limit_rules == [{"reads": 20, "period_days": 1}]
     assert ai_policy.updated_by == "ops"
     out = capsys.readouterr().out
     assert "models        : gemini-3.5-flash-lite -> gemini-3.8-flash" in out
@@ -983,8 +966,7 @@ def test_the_policy_command_gives_a_company_hkd_credits(ai_policy, shop, capsys)
 
 
 @pytest.mark.parametrize("args, says", [
-    (["--set-rules", '[{"reads": "ten"}]'], "whole number"),
-    (["--set-rules", "not json"], "not JSON"),
+    (["--set-user-reads-per-minute", "ten"], "not JSON"),
     (["--set-cycle-hkd", "1.005"], "whole cents"),
     (["--set-hkd-per-usd", "free"], "hkd_per_usd"),
     (["--set-models", "openai:gpt-6.1-terra"], "approved provider"),
