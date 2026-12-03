@@ -59,9 +59,11 @@ minty-petty-cash-api's `python manage.py ai_policy`, never a release:
 - **The allowance is in HKD and comes with the subscription, never billed (the user, 2026-12-02;
   minty-db v0.23, minty-shared v0.31).** AI is no longer its own product: no AI trial
   (`ai_policy.default_grant` and `cycle_tokens` are no longer read).
-  - `ai_policy.cycle_hkd` (live HKD 20) is **one `cycle` grant for the company's module trial** - from
-    its earliest running trial to the latest `trial_end` (two modules' trials share it), expiring then
-    - **and one per billing period while it pays**: the period from the payer's anchor, expiring at its
+  - `ai_policy.cycle_hkd` (live HKD 20) is **one start grant per company, ever** (the user,
+    2026-12-03): given once its trials are created (its FIRST module's 30-day trial; nothing while
+    it is still being set up), ending with that trial or its first charge, whichever comes first. A
+    later module's trial, or a company whose first trial ended unpaid, gets nothing more (`why:
+    "no_subscription"`). Then **one per billing period while it pays**: the period from the payer's anchor, expiring at its
     end, no rollover, prorated exactly like billing in whole cents from the company's first charge when
     that falls inside the period (18 of 30 days left = HKD 12.00). A period grant only while a paid
     module's access stands (`app_access_until`, else `paid_through`, plus the past-due window): none

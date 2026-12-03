@@ -157,7 +157,7 @@ def test_a_receipt_is_read_against_the_company_s_own_lists(client, shop, model):
     first = AiRead.objects.get(entity_id=shop.entity.id, status="ok").created_at.isoformat()
     assert body["reader"] == {"enabled": True, "reads_used": None, "reads_limit": None, "reads_left": None,
                               "percent_left": 50, "hkd_left": "0.049985", "blocked": False, "resumes_at": None,
-                              "rate_limited": False,
+                              "rate_limited": False, "why": None,
                               "first_read_at": first}
     s = body["suggestions"]
     # no confidence is asked (owner, 2026-11-20): every value is filled and marked to check
@@ -1126,3 +1126,43 @@ def test_the_policy_command_sets_the_speed_limit_or_none(ai_policy, capsys):
     ai_policy.refresh_from_db()
     assert ai_policy.user_reads_per_minute is None
     assert "per person    : no cap" in capsys.readouterr().out
+
+
+# --- the start allowance: from creation, to the first module's trial end (the user, 2026-12-03) --
+
+
+def test_nothing_while_being_set_up_then_hkd_20_when_the_trials_are_created(shop, ai_policy, on_trial):
+    """The user, 2026-12-03: the HKD 20 is given only once the trials are created."""
+    from minty_db.models import Entity
+
+    EntityModuleSubscription.objects.filter(id=on_trial.id).delete()
+    Entity.objects.filter(id=shop.entity.id).update(status="onboarding")
+    policy = ai_allowance.load_policy()
+
+    read_id, allowance = ai_allowance.reserve(shop.entity.id, shop.owner.id, "petty_cash", policy)
+
+    assert read_id is None and allowance.why == "no_subscription"
+    assert not AiGrant.objects.filter(entity_id=shop.entity.id).exists()
+
+    started = timezone.now()
+    row = EntityModuleSubscription.objects.create(
+        entity_id=shop.entity.id, function_code="PETTY_CASH", phase="trial",
+        trial_end=started + timedelta(days=30), app_access_until=started + timedelta(days=30))
+    assert ai_allowance.reserve(shop.entity.id, shop.owner.id, "petty_cash", policy)[0] is not None
+    [grant] = AiGrant.objects.filter(entity_id=shop.entity.id)
+    assert (grant.source, grant.hkd_total, grant.expires_at) == ("cycle", Decimal("0.10"), row.trial_end)
+
+
+def test_a_company_whose_first_trial_ended_unpaid_has_no_subscription_allowance(shop, ai_policy, on_trial):
+    EntityModuleSubscription.objects.filter(id=on_trial.id).update(
+        phase="expired", trial_end=timezone.now() - timedelta(days=1))
+    later = timezone.now() - timedelta(hours=1)  # a second module's trial brings nothing more
+    EntityModuleSubscription.objects.create(
+        entity_id=shop.entity.id, function_code="PAYMENT_REQUEST", phase="trial",
+        trial_end=later + timedelta(days=30), app_access_until=later + timedelta(days=30))
+
+    allowance = ai_allowance.status(shop.entity.id, ai_allowance.load_policy())
+
+    assert allowance.blocked and allowance.why == "no_subscription"
+    assert ai_allowance.reserve(shop.entity.id, shop.owner.id, "petty_cash", ai_allowance.load_policy())[0] is None
+    assert not AiGrant.objects.filter(entity_id=shop.entity.id).exists()
