@@ -8,7 +8,36 @@ writes; the catalogue's ``is_active`` says a module is offered, never who may us
 
 from __future__ import annotations
 
-from minty_db.models import EntityFunction, EntityFunctionMap
+from datetime import UTC, datetime
+
+from minty_db.models import EntityFunction, EntityFunctionMap, EntityModuleSubscription
+from minty_shared.trials import ModuleRow, trial_ended, trial_lapsed
+
+#: :func:`module_state` answers.
+ON = "on"
+OFF = "module_off"
+TRIAL_ENDED = "trial_ended"
+
+
+def _module_rows(entity_id) -> list[ModuleRow]:
+    return [
+        ModuleRow(*values)
+        for values in EntityModuleSubscription.objects.filter(entity_id=entity_id).values_list(
+            "function_code", "phase", "trial_end", "first_billed_at", "payer_user_id"
+        )
+    ]
+
+
+def module_state(entity_id: str, function_code: str, now: datetime | None = None) -> str:
+    """``ON``, or why not: ``TRIAL_ENDED`` (expired by subscription-api's hourly pass, or past
+    ``trial_end`` and certain to be - ``minty_shared.trials``; the cut lands at ``trial_end``, not
+    mid-session at the pass, known gap 2026-12-02) or ``OFF`` (anything else: never subscribed,
+    cancelled, switched off)."""
+    now = now or datetime.now(UTC)
+    rows = _module_rows(entity_id) if entity_id else []
+    if is_module_enabled(entity_id, function_code) and not trial_lapsed(rows, function_code, now):
+        return ON
+    return TRIAL_ENDED if trial_ended(rows, function_code, now) else OFF
 
 
 def is_module_enabled(entity_id: str, function_code: str) -> bool:

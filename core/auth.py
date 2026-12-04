@@ -39,7 +39,7 @@ from minty_db.models import Entity, User, UserEntity
 from minty_shared import logctx, tokens
 from ninja.security import HttpBearer
 
-from core.entitlements import is_module_enabled
+from core import entitlements
 from core.exceptions import Refused
 from core.policy import has_entity_access, is_superuser
 from core.roles import entity_role_label
@@ -56,6 +56,9 @@ ONBOARDING = "This company is still setting up. Finish setting it up to use Pett
 NO_MODULE = (
     "Petty Cash isn't switched on for this company. An admin can turn it on in the company's modules."
 )
+TRIAL_ENDED = "Your Petty Cash free trial has ended. An admin can subscribe in Module & Subscription."
+#: The module refusal's code - minty-petty-cash-web shows its trial-ended dialog on it, never a toast.
+MODULE_OFF_CODE = "module_off"
 
 
 @dataclass(frozen=True)
@@ -139,8 +142,10 @@ class PettyCashBearerAuth(HttpBearer):
         org_status = Entity.objects.filter(id=company.id).values_list("status", flat=True).first()
         if org_status == EntityStatus.ONBOARDING:
             raise Refused(ONBOARDING, 409)
-        if not is_module_enabled(company.id, ModuleCode.PETTY_CASH):
-            raise Refused(NO_MODULE, 403)
+        state = entitlements.module_state(company.id, ModuleCode.PETTY_CASH)
+        if state != entitlements.ON:
+            message = TRIAL_ENDED if state == entitlements.TRIAL_ENDED else NO_MODULE
+            raise Refused(message, 403, code=MODULE_OFF_CODE, reason=state)
 
         request.auth_user = user
         request.company = company

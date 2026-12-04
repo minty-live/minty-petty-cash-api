@@ -4,8 +4,11 @@ every answer - a bare 401 reads to the browser as a CORS failure."""
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from minty_db.enums import EntityRole, EntityStatus, SystemRole
+from minty_db.models import EntityModuleSubscription
 
 from petty_cash.tests.conftest import HUB, WEB, headers, make_entity, make_user, url
 
@@ -205,8 +208,63 @@ def test_petty_cash_switched_off_is_refused(client, db):
 
     assert resp.status_code == 403
     assert resp.json() == {
-        "error": "Petty Cash isn't switched on for this company. An admin can turn it on in the company's modules."
+        "error": "Petty Cash isn't switched on for this company. An admin can turn it on in the company's modules.",
+        "code": "module_off",
+        "reason": "module_off",
     }
+
+
+TRIAL_ENDED = {
+    "error": "Your Petty Cash free trial has ended. An admin can subscribe in Module & Subscription.",
+    "code": "module_off",
+    "reason": "trial_ended",
+}
+
+
+def _trial(entity, *, phase="trial", ends_in=timedelta(minutes=-47), payer=None):
+    EntityModuleSubscription.objects.create(
+        entity_id=entity.id, function_code="PETTY_CASH", phase=phase, payer_user_id=payer,
+        trial_end=datetime.now(UTC) + ends_in,
+    )
+
+
+def test_a_payerless_trial_past_its_end_is_refused_before_the_hourly_pass(client, db):
+    # The known gap (2026-12-02): trial_end passed, the switch still on until close-trials runs.
+    owner = make_user()
+    entity = make_entity(owner)
+    _trial(entity)
+
+    resp = _get(client, entity.id, headers(owner.id))
+
+    assert resp.status_code == 403
+    assert resp.json() == TRIAL_ENDED
+
+
+def test_a_trial_still_running_is_let_in(client, db):
+    owner = make_user()
+    entity = make_entity(owner)
+    _trial(entity, ends_in=timedelta(days=3))
+
+    assert _get(client, entity.id, headers(owner.id)).status_code == 200
+
+
+def test_a_trial_with_a_payer_waits_for_the_pass_that_may_convert_it(client, db):
+    owner = make_user()
+    entity = make_entity(owner)
+    _trial(entity, payer=owner.id)
+
+    assert _get(client, entity.id, headers(owner.id)).status_code == 200
+
+
+def test_a_trial_the_pass_expired_says_the_trial_ended(client, db):
+    owner = make_user()
+    entity = make_entity(owner, petty_cash=False)
+    _trial(entity, phase="expired")
+
+    resp = _get(client, entity.id, headers(owner.id))
+
+    assert resp.status_code == 403
+    assert resp.json() == TRIAL_ENDED
 
 
 def test_a_superuser_enters_any_company_with_no_role(client, shop):
