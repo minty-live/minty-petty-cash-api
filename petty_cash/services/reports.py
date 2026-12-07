@@ -147,6 +147,16 @@ def actual_cash_total(report: Report) -> Decimal | None:
     return None
 
 
+def till_total(report: Report) -> Decimal | None:
+    """The till: what was counted plus the Cash Count's Adjustment - the deposit corrected after
+    submit (``deposit_correction``: +500 when 500 of the deposit stayed in the till, -500 when 500
+    more went to the bank; the owner, 2026-12-07). None when never counted."""
+    counted = actual_cash_total(report)
+    if counted is None:
+        return None
+    return cents(counted + cents(report.deposit_correction))
+
+
 def first_report_defaults(entity_id) -> tuple[Decimal, object]:
     """``(opening_balance, start_date)`` for the company's FIRST report, from onboarding's settings
     row; ``(0, None)`` without one."""

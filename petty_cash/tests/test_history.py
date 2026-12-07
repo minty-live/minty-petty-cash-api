@@ -272,3 +272,61 @@ def test_edit_details_needs_the_report_edit_right(client, shop, flask):
 
     assert resp.status_code == 200, resp.json()
     assert resp.json()["reports"][0]["permissions"] == {"edit": False, "delete": False, "edit_details": False}
+
+
+def test_an_updated_row_says_what_changed_since_its_publish(client, shop, flask):
+    """The Updated badge's (i) (owner, 2026-12-07): the changes since the last publish, newest first,
+    each with who and when - as sentences the app shows as they are. Five at most, then how many more."""
+    from datetime import datetime, timezone as tz
+
+    published_at = datetime(2026, 10, 13, 10, 0, tzinfo=tz.utc)
+    edited = _older(shop, days_back=0, xero_integrated=False, publishing_status="completed",
+                    published_at=published_at)
+    clean = _older(shop, days_back=1, xero_integrated=True, publishing_status="completed",
+                   published_at=published_at)
+
+    def line(minutes, field, old=None, new=None, report=edited, action="updated"):
+        row = ReportHistory.objects.create(id=uuid.uuid4(), report_id=report.id, user_id=shop.owner.id,
+                                           action=action, field_changed=field, old_value=old, new_value=new)
+        ReportHistory.objects.filter(id=row.id).update(created_at=published_at + timedelta(minutes=minutes))
+
+    line(-5, "discrepancy_reason", "a", "b")  # before the publish: not a change since
+    line(-1, None, action="published")
+    line(1, "deposit_correction", "HKD 1,000.00", "HKD 500.00 (Adjustment +500.00)")
+    line(2, "xero_deposit", None, "Xero not updated: Xero could not be reached")
+    line(3, "discrepancy_reason", "", "Paid a courier")
+    line(4, "cash_addition_type", "personal", "company")
+    line(5, "expense_x", "Cleaning: HKD 50.00", "Cleaning: description added")
+    line(6, "cash_count", "previous_cash_count", "Cash Count: HKD 1,000.00", action="added")
+    line(1, "discrepancy_reason", "", "x", report=clean)
+
+    rows = {r["id"]: r for r in _get(client, shop).json()["reports"]}
+
+    changes = rows[str(edited.id)]["changes"]
+    assert [c["text"] for c in changes["items"]] == [
+        "Cash Count: HKD 1,000.00",
+        "Expense line - Cleaning: description added",
+        "Cash addition from Company",
+        "Difference reason changed",
+        "Xero not updated: Xero could not be reached",
+    ]
+    assert changes["more"] == 1  # the deposit correction, sixth
+    assert changes["items"][0]["by"] == "Olive"
+    assert changes["items"][0]["at"] == "2026-10-13T18:06:00+08:00"
+    assert rows[str(clean.id)]["changes"] is None  # not Updated: no (i)
+
+
+def test_the_deposit_correction_reads_as_a_sentence(client, shop, flask):
+    from datetime import datetime, timezone as tz
+
+    edited = _older(shop, days_back=0, xero_integrated=False, publishing_status="completed",
+                    published_at=datetime(2026, 10, 13, 10, 0, tzinfo=tz.utc))
+    ReportHistory.objects.create(id=uuid.uuid4(), report_id=edited.id, user_id=shop.owner.id, action="updated",
+                                 field_changed="deposit_correction", old_value="HKD 1,000.00",
+                                 new_value="HKD 500.00 (Adjustment +500.00)")
+
+    changes = _get(client, shop).json()["reports"][0]["changes"]
+
+    assert [c["text"] for c in changes["items"]] == [
+        "Bank Deposit HKD 1,000.00 → HKD 500.00 (Adjustment +500.00)"]
+    assert changes["more"] == 0

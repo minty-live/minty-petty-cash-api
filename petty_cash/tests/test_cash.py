@@ -216,6 +216,24 @@ def test_an_exact_count_moves_on_to_ending(client, shop, notes):
     assert _history(draft) == [("cash_count", "Cash Count: HKD 55.00")]
 
 
+def test_a_reopened_day_counts_its_adjustment_in_the_till(client, shop, notes):
+    """A day whose deposit was corrected after submit (the Cash Count's Adjustment, 2026-12-07),
+    reopened: the till is its counts plus the Adjustment, so the same count is still exact."""
+    draft = _counted(shop, bank_deposit=80, closing_balance=75, deposit_correction=20)  # 20 of 100 kept
+
+    assert _get(client, shop, "cash-count").json()["deposit_correction"] == 20
+    resp = _put(client, shop, "cash-count", {"counts": {notes[50]: 1, notes[5]: 1}})
+
+    assert resp.status_code == 200, resp.json()
+    assert resp.json()["discrepancy"] == {"amount": 0, "kind": "none"}
+    assert _history(draft) == [("cash_count", "Cash Count: HKD 75.00")]
+
+
+def test_a_count_with_no_adjustment_says_null(client, shop, notes):
+    _counted(shop)
+    assert _get(client, shop, "cash-count").json()["deposit_correction"] is None
+
+
 def test_a_short_count_is_negative_and_the_safebox_counts_towards_it(client, shop, notes):
     draft = _counted(shop)
 

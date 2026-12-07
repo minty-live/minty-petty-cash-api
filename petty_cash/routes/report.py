@@ -44,7 +44,7 @@ from core.policy import (
     has_permission,
 )
 from petty_cash.days import hk
-from petty_cash.money import cents, out
+from petty_cash.money import cents, out, out_or_none
 from petty_cash.routes._input import form_and_files, json_body
 from petty_cash.routes.close import _iso, _sales_history, report_totals
 from petty_cash.routes.expenses import _company_line, lines_payload
@@ -126,7 +126,9 @@ def report_figures(report: Report, entity_id) -> dict:
             "expenses": out(report.expense_total),
             "bank_deposit": out(report.bank_deposit),
             "expected": out(expected_cash(report)),
-            "counted": out(counted),
+            "counted": out(counted),  # the till: the counts plus the Adjustment
+            # the Cash Count's Adjustment: the deposit corrected after submit (null = never changed)
+            "deposit_correction": out_or_none(report.deposit_correction),
             "safe_box": out(report.safe_box_balance),
             "difference": {"amount": out(report.discrepancy_amount), "kind": str(report.discrepancy_type or "none"),
                            "reason": report.discrepancy_reason or ""},

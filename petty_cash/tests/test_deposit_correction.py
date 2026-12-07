@@ -21,6 +21,8 @@ from minty_db.models import (
     Entity,
     EntityPettycashSettings,
     Report,
+    ReportCashCount,
+    ReportHistory,
     UserEntity,
     XeroReportSync,
 )
@@ -152,12 +154,111 @@ def test_the_closing_balance_keeps_the_counted_difference(client, shop, day, xer
     assert _post(client, shop).json()["closing_balance"] == 16950.0
 
 
-def test_a_larger_deposit_is_refused_and_nothing_changes(client, shop, day, xero):
+def test_a_deposit_above_the_cash_on_hand_is_refused_and_nothing_changes(client, shop, day, xero):
     report, _ = day
-    resp = _post(client, shop, {**BODY, "amount": 5000.01})
-    assert resp.status_code == 400 and resp.json() == {"error": dc.LARGER}
+    resp = _post(client, shop, {**BODY, "amount": 20000.01})
+    assert resp.status_code == 400
+    assert resp.json() == {"error": "The deposit can't be more than the cash on hand. Enter HKD 20,000.00 or less."}
     report.refresh_from_db()
-    assert report.bank_deposit == Decimal("5000.00")
+    assert (report.bank_deposit, report.deposit_correction) == (Decimal("5000.00"), None)
+
+
+def test_a_report_with_no_deposit_is_never_raised(client, shop, day, xero):
+    """The dashboard offers the correction only for a day that deposited; with nothing in Xero to
+    reverse, a deposit can't be added here."""
+    report, _ = day
+    Report.objects.filter(id=report.id).update(bank_deposit=0, closing_balance=20000)
+    resp = _post(client, shop, {**BODY, "amount": 100})
+    assert resp.status_code == 400 and resp.json() == {"error": dc.NO_DEPOSIT}
+    assert Report.objects.get(id=report.id).deposit_correction is None
+
+
+# ---- the Cash Count's Adjustment (the owner, 2026-12-07) ----------------------------------------
+
+
+@pytest.fixture
+def counted(shop, notes, day):
+    """The previous day as the owner's screenshots have it: opening 2,000, a deposit of 1,000, one
+    1,000 note counted, closing 1,000."""
+    report, _ = day
+    Report.objects.filter(id=report.id).update(opening_balance=2000, adjusted_opening_balance=2000,
+                                               bank_deposit=1000, closing_balance=1000, safe_box_balance=0,
+                                               completed_sections=["opening", "sales", "expenses", "deposit",
+                                                                   "cash_count", "ending"])
+    ReportCashCount.objects.create(report_id=report.id, cash_id=notes[1000], quantity=1, cash_value=Decimal("1000"))
+    return Report.objects.get(id=report.id)
+
+
+def _cash(client, shop, report):
+    return client.get(url(shop.entity.id, f"/reports/{report.id}"), headers=headers(shop.owner.id)).json()["cash"]
+
+
+def test_a_smaller_deposit_adds_the_difference_to_the_till(client, shop, counted, xero):
+    resp = _post(client, shop, {**BODY, "amount": 500})
+
+    assert resp.status_code == 200 and resp.json()["closing_balance"] == 1500.0
+    report = Report.objects.get(id=counted.id)
+    assert (report.deposit_correction, report.discrepancy_amount) == (Decimal("500.00"), Decimal("0.00"))
+    cash = _cash(client, shop, report)
+    assert (cash["deposit_correction"], cash["counted"], cash["expected"]) == (500, 1500, 1500)
+    assert cash["difference"]["kind"] == "none"  # no false shortage
+
+
+def test_a_larger_deposit_takes_the_difference_from_the_till(client, shop, counted, xero):
+    resp = _post(client, shop, {**BODY, "amount": 1500})
+
+    assert resp.status_code == 200 and resp.json()["closing_balance"] == 500.0
+    assert Report.objects.get(id=counted.id).deposit_correction == Decimal("-500.00")
+    cash = _cash(client, shop, counted)
+    assert (cash["deposit_correction"], cash["counted"], cash["expected"]) == (-500, 500, 500)
+
+
+def test_a_larger_deposit_than_the_till_holds_is_refused(client, shop, counted, xero):
+    resp = _post(client, shop, {**BODY, "amount": 2000.01})  # cash on hand 2,000: refused there first
+    assert resp.status_code == 400
+    ReportCashCount.objects.filter(report_id=counted.id).update(quantity=0)  # nothing in the till
+    Report.objects.filter(id=counted.id).update(discrepancy_amount=-1000, discrepancy_type="short")
+
+    resp = _post(client, shop, {**BODY, "amount": 1000.01})
+
+    assert resp.status_code == 400 and resp.json() == {"error": dc.TILL_SHORT}
+    assert Report.objects.get(id=counted.id).bank_deposit == Decimal("1000.00")
+
+
+def test_corrections_add_up(client, shop, counted, xero):
+    assert _post(client, shop, {**BODY, "amount": 800}).status_code == 200
+    assert _post(client, shop, {**BODY, "amount": 600}).status_code == 200
+    assert Report.objects.get(id=counted.id).deposit_correction == Decimal("400.00")
+    assert _cash(client, shop, counted)["counted"] == 1400
+
+
+def test_no_deposit_puts_all_of_it_back_in_the_till(client, shop, counted, xero):
+    assert _post(client, shop, {"kind": "no", "date": DAY.isoformat(), "amount": 0}).status_code == 200
+    assert Report.objects.get(id=counted.id).deposit_correction == Decimal("1000.00")
+
+
+def test_the_same_amount_is_no_adjustment(client, shop, counted, xero):
+    """The Adjustment shows only when the deposit changed: the same amount leaves it unset."""
+    assert _post(client, shop, {**BODY, "amount": 1000}).status_code == 200
+    assert Report.objects.get(id=counted.id).deposit_correction is None
+    assert _cash(client, shop, counted)["deposit_correction"] is None
+
+
+def test_a_net_zero_change_still_shows_the_adjustment(client, shop, counted, xero):
+    _post(client, shop, {**BODY, "amount": 500})
+    _post(client, shop, {**BODY, "amount": 1000})
+    assert _cash(client, shop, counted)["deposit_correction"] == 0
+
+
+def test_a_published_larger_deposit_reverses_and_replaces_it_in_xero(client, shop, counted, xero):
+    _published(counted)
+    xero.transfers = [{"BankTransferID": "bt-orig", "Reference": "MT20261013Deposit", "Amount": 1000.0}]
+
+    body = _post(client, shop, {**BODY, "amount": 1500}).json()
+
+    assert body["xero_status"] == "success"
+    assert [(p["Reference"], p["Amount"]) for p in xero.posted] == [
+        ("MT20261013DepositReversal", 1000.0), ("MT20261013DepositUpdated", 1500.0)]
 
 
 @pytest.mark.parametrize("unmapped, named", [
@@ -361,3 +462,63 @@ def test_a_published_report_with_no_previous_deposit_never_asks_xero(client, sho
     Report.objects.filter(id=report.id).update(bank_deposit=0, closing_balance=20000)
     body = _post(client, shop, {"kind": "no", "date": DAY.isoformat(), "amount": 0}).json()
     assert body["xero_status"] == "skipped" and xero.gets == []
+
+
+# ---- the report's history and the Updated status (owner, 2026-12-07) -----------------------------
+
+
+def _lines(report):
+    return list(ReportHistory.objects.filter(report_id=report.id).order_by("created_at")
+                .values_list("user_id", "action", "field_changed", "old_value", "new_value"))
+
+
+def test_a_change_is_written_to_the_days_history_with_who_made_it(client, shop, counted, xero):
+    _post(client, shop, {**BODY, "amount": 500})
+    assert _lines(counted) == [(shop.owner.id, "updated", "deposit_correction", "HKD 1,000.00",
+                                "HKD 500.00 (Adjustment +500.00)")]
+
+
+def test_a_larger_deposit_writes_a_minus_adjustment(client, shop, counted, xero):
+    _post(client, shop, {**BODY, "amount": 1500})
+    assert _lines(counted)[0][4] == "HKD 1,500.00 (Adjustment -500.00)"
+
+
+def test_the_same_amount_writes_no_history(client, shop, counted, xero):
+    _post(client, shop, {**BODY, "amount": 1000})
+    assert _lines(counted) == []
+
+
+def test_a_published_day_corrected_in_xero_stays_published(client, shop, counted, xero):
+    _published(counted)
+    xero.transfers = [{"BankTransferID": "bt-orig", "Reference": "MT20261013Deposit", "Amount": 1000.0}]
+
+    assert _post(client, shop, {**BODY, "amount": 500}).json()["xero_status"] == "success"
+
+    report = Report.objects.get(id=counted.id)
+    assert (report.xero_integrated, report.status) == (True, "published")
+    assert [line[2] for line in _lines(counted)] == ["deposit_correction"]
+
+
+def test_a_published_day_xero_did_not_take_is_updated_with_why(client, shop, counted, xero):
+    """The Xero step failed: the day reads "Updated" (Xero holds the old deposit) and publishing
+    it again puts the corrected deposit in Xero."""
+    from petty_cash.services.report_page import report_status
+
+    _published(counted)
+    xero.transfers = []  # the original transfer is not found: nothing posted
+
+    body = _post(client, shop, {**BODY, "amount": 500}).json()
+
+    assert (body["status"], body["xero_status"]) == ("warning", "failed")
+    report = Report.objects.get(id=counted.id)
+    assert (report.xero_integrated, report.status, report.publishing_status) == (False, "submitted", "completed")
+    assert report_status(report) == ("Updated", "warning")
+    (_, _, field, _, why), = _lines(counted)[1:]
+    assert field == "xero_deposit"
+    assert why.startswith("Xero not updated: No BankTransfer in Xero matched date 2026-10-13")
+
+
+def test_an_unpublished_day_stays_submitted(client, shop, counted, xero):
+    _post(client, shop, {**BODY, "amount": 500})
+    report = Report.objects.get(id=counted.id)
+    assert (report.status, report.xero_integrated) == ("submitted", False)

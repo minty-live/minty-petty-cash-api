@@ -11,6 +11,8 @@ from django.db.models import Q
 from minty_db.enums import ReportStatus
 from minty_db.models import Report, ReportHistory, User
 
+from petty_cash.days import hk
+
 #: The history page's filter chips -> the Status pills each keeps (``report_page.report_status``).
 STATUS_FILTERS = ("draft", "submitted", "published", "failed")
 WORKING = ("failed", "publishing")
@@ -57,3 +59,72 @@ def report_history(entity_id, *, status=None, start_date=None, end_date=None, pa
     latest = Report.objects.filter(entity_id=entity_id).order_by("-transaction_date").values_list("id", flat=True).first()
     return {"reports": rows, "first_names": first_names, "publishers": publishers, "total_count": total_count, "total_pages": total_pages,
             "latest_report_id": str(latest) if latest else None}
+
+
+# ---- the Updated badge's (i): what changed since the publish (owner, 2026-12-07) ------------------
+
+#: The bubble lists this many changes, newest first, then says how many more.
+CHANGES_SHOWN = 5
+#: A publish attempt is not a change to the report.
+_NOT_CHANGES = Q(action="published") | Q(action__startswith="publish_failed")
+
+
+def change_text(field: str | None, old: str | None, new: str | None) -> str:
+    """One ``report_history`` row as the sentence the bubble shows: the edits that move no balance
+    (Edit Details), the deposit corrected from the next day, and the wizard's own lines when a
+    reopened day was submitted again."""
+    field, old, new = field or "", old or "", new or ""
+    if field == "deposit_correction":
+        return f"Bank Deposit {old} → {new}"
+    if field == "xero_deposit":
+        return new
+    if field == "discrepancy_reason":
+        return "Difference reason changed"
+    if field == "cash_addition_type":
+        return f"Cash addition from {new.capitalize()}"
+    if field.startswith("expense_"):
+        return f"Expense line - {new}"
+    if field == "opening_entry":
+        return "Opening changed"
+    if field == "sales_entry":
+        return "Sales changed"
+    if field == "expense":
+        if new == "deleted":
+            return "An expense deleted"
+        if new.startswith("updated to amount:"):
+            return f"Expense {new}"
+        return new
+    if field in ("bank_deposit", "cash_count"):
+        return new
+    return field.replace("_", " ").capitalize() + " changed"
+
+
+def changes_since_publish(reports) -> dict:
+    """``{report id: {items: [{text, by, at}], more}}`` for the rows that read "Updated": the
+    history lines written since the report's last publish (``published_at``), newest first - one
+    query for the page. ``by`` is a first name (None when the line names nobody), ``at`` Hong Kong
+    time (ISO)."""
+    updated = [r for r in reports if r.publishing_status == "completed" and not r.xero_integrated
+               and str(r.status or "submitted") != "draft"]
+    if not updated:
+        return {}
+    since = Q()
+    for report in updated:
+        one = Q(report_id=report.id)
+        if report.published_at:
+            one &= Q(created_at__gt=report.published_at)
+        since |= one
+    lines = (ReportHistory.objects.filter(since).exclude(_NOT_CHANGES).select_related("user")
+             .order_by("-created_at", "-id"))
+    answer = {str(r.id): {"items": [], "more": 0} for r in updated}
+    for line in lines:
+        entry = answer[str(line.report_id)]
+        if len(entry["items"]) >= CHANGES_SHOWN:
+            entry["more"] += 1
+            continue
+        entry["items"].append({
+            "text": change_text(line.field_changed, line.old_value, line.new_value),
+            "by": (line.user.first_name or None) if line.user else None,
+            "at": hk(line.created_at).isoformat() if line.created_at else None,
+        })
+    return answer

@@ -94,5 +94,5 @@ def deposit_correction(request):
     correction, problem = valid_correction(json_body(request))
     if problem:
         raise Refused(problem, 422)
-    answer, status = correct_deposit(entity_id, correction)
+    answer, status = correct_deposit(entity_id, correction, request.auth_user)
     return JsonResponse(answer, status=status)

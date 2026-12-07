@@ -26,7 +26,7 @@ from minty_db.models import Report, ReportExpense
 from petty_cash.money import cents
 from petty_cash.services.cash import NEGATIVE, difference, expected_cash
 from petty_cash.services.denominations import refresh_cash_stock
-from petty_cash.services.reports import actual_cash_total, future_date_error, last_submitted
+from petty_cash.services.reports import future_date_error, last_submitted, till_total
 from petty_cash.services.sales import cash_sales_from_detail
 
 logger = logging.getLogger("petty-cash-api")
@@ -49,8 +49,9 @@ class SubmitRefused(Exception):
 
 
 def counted_now(report: Report) -> tuple[Decimal, Decimal]:
-    """``(till + safebox, the difference that count makes against the expected cash NOW)``."""
-    till = actual_cash_total(report) or Decimal("0.00")
+    """``(till + safebox, the difference that count makes against the expected cash NOW)``; the till
+    includes the Cash Count's Adjustment."""
+    till = till_total(report) or Decimal("0.00")
     safe_box = cents(report.safe_box_balance)
     return cents(till + safe_box), difference(report, till, safe_box)
 

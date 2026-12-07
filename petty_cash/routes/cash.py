@@ -22,7 +22,7 @@ from ninja import Router
 
 from core.exceptions import Refused
 from petty_cash.days import parse_day
-from petty_cash.money import out
+from petty_cash.money import out, out_or_none
 from petty_cash.routes._input import (
     BAD_DATE,
     action_type,
@@ -145,6 +145,8 @@ def cash_count_payload(entity_id, day) -> dict:
         **_figures(draft),
         "denominations": denominations_payload(entity_id, draft.id),
         "safe_box_balance": out(draft.safe_box_balance),
+        # the Cash Count's Adjustment: a deposit corrected after submit (null = never), in the till
+        "deposit_correction": out_or_none(draft.deposit_correction),
         "discrepancy": {
             "amount": out(draft.discrepancy_amount),
             "kind": str(draft.discrepancy_type or "none"),

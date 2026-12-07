@@ -31,7 +31,6 @@ from petty_cash.days import today
 from petty_cash.money import cents
 from petty_cash.services.reports import (
     NOT_SENT,
-    actual_cash_total,
     check_version,
     find_draft,
     first_report_defaults,
@@ -42,6 +41,7 @@ from petty_cash.services.reports import (
     mark_saved,
     previous_report,
     submitted_report_for,
+    till_total,
     update_draft_progress,
 )
 
@@ -192,7 +192,7 @@ def opening_state(entity_id, selected_date) -> dict:
         if previous.closing_balance is not None:
             opening = cents(previous.closing_balance)
         else:
-            counted = actual_cash_total(previous)
+            counted = till_total(previous)
             opening = counted if counted is not None else Decimal("0.00")
     else:
         opening = first_report_defaults(entity_id)[0]

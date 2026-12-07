@@ -9,12 +9,17 @@ Ported from Flask in Phase 3 of the Flask retirement (2026-11-05). It replaces t
 - ``report/services/shared.py``: ``update_report_after_deposit_change``, ``recalculate_report``,
   ``propagate_opening_balance_to_next_day_draft``.
 
-The deposit can only go down (or to none), and only when the deposit and petty cash accounts are
-mapped. The report and the next day's draft are recalculated and saved first, in one transaction.
+The deposit can go down (or to none) or up - up to the day's cash on hand, and no further than the
+till holds (the owner, 2026-12-07; Flask let it only go down) - and only when the deposit and
+petty cash accounts are mapped. The difference is the Cash Count's Adjustment
+(``report.deposit_correction``): what stayed in the till (+) or left it (-), added to the till so
+the day shows no shortage that isn't one. The report and the next day's draft are recalculated
+and saved first, in one transaction.
 Then, when the report is in Xero, Xero is brought into line. Xero's bank transfers can't be
-edited, so a reversal is posted and, for a smaller deposit, a replacement: the ledger keeps a trail
-of the correction. A Xero failure after the save is a ``warning``: the report is corrected and the
-person is told to check Xero.
+edited, so a reversal is posted and, for a deposit above 0, a replacement: the ledger keeps a trail
+of the correction. A Xero failure after the save is a ``warning``: the report is corrected, the
+person is told to check Xero, and the day reads "Updated" until it is published again (owner,
+2026-12-07). Each change is a line of the day's history, with who made it.
 
 Deliberate differences from Flask:
 - Money is exact (Decimal), never float.
@@ -36,7 +41,9 @@ from minty_db.models import Entity, Report, ReportSale, SaleInfo
 
 from core.xero_tokens import XeroTokenUnavailable, xero_token
 from petty_cash.money import cents, out
-from petty_cash.services.reports import currency_code
+from petty_cash.services.cash import _money, cash_on_hand
+from petty_cash.services.report_edits import mark_diverged_from_xero
+from petty_cash.services.reports import currency_code, log_history, till_total
 from petty_cash.services.sales import CASH_VALUE_NAME, cash_sales_from_detail
 from petty_cash.services.xero_settings import account_for_role
 from petty_cash.xero import client, publish_record
@@ -48,7 +55,8 @@ _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 #: Two amounts in Xero are the same deposit when they differ by less than half a cent.
 _SAME_AMOUNT = Decimal("0.005")
 
-LARGER = "That deposit is larger than the previous one — could you double-check the amount?"
+NO_DEPOSIT = "That day had no deposit, so there's none to change."
+TILL_SHORT = "The till doesn't hold that much more cash. Could you double-check the amount?"
 FAILED = "Something went wrong on my end while checking that deposit. Mind trying again?"
 
 
@@ -131,14 +139,40 @@ def _carry_to_next_day_draft(report: Report) -> None:
     draft.save()
 
 
+def _signed(amount: Decimal) -> str:
+    """``+500.00`` / ``-500.00``, as the app writes the Adjustment."""
+    return f"{'+' if amount > 0 else ''}{amount:,.2f}"
+
+
 @transaction.atomic
-def _apply(report_id, amount: Decimal) -> Report:
+def _apply(report_id, amount: Decimal, user) -> Report:
     report = Report.objects.select_for_update().get(id=report_id)
+    previous = cents(report.bank_deposit)
+    change = previous - amount
+    if change:
+        # the Cash Count's Adjustment: what stayed in the till (+) or left it for the bank (-)
+        report.deposit_correction = cents(report.deposit_correction) + change
     report.bank_deposit = amount
     recalculate(report)
     report.save()
+    if change:
+        # the day's history says who changed the deposit and by how much (owner, 2026-12-07)
+        log_history(report, user, action="updated", field_changed="deposit_correction",
+                    old_value=_money(report, previous),
+                    new_value=f"{_money(report, amount)} (Adjustment {_signed(change)})")
     _carry_to_next_day_draft(report)
     return report
+
+
+@transaction.atomic
+def _xero_not_updated(report_id, user, why: str) -> None:
+    """The Xero step failed: Xero still holds the old deposit, so the day reads "Updated" (as an
+    edit after a publish does) until it is published again, which puts the corrected deposit in
+    Xero (owner, 2026-12-07). Its history says why."""
+    report = Report.objects.select_for_update().get(id=report_id)
+    mark_diverged_from_xero(report)
+    report.save(update_fields=["xero_integrated", "status"])
+    log_history(report, user, action="updated", field_changed="xero_deposit", new_value=f"Xero not updated: {why}")
 
 
 # ---- Xero ------------------------------------------------------------------------------------
@@ -264,8 +298,9 @@ def correct_in_xero(entity_id, report: Report, previous: Decimal, new: Decimal) 
 # ---- the answer ------------------------------------------------------------------------------
 
 
-def correct_deposit(entity_id, correction: dict) -> tuple[dict, int]:
+def correct_deposit(entity_id, correction: dict, user=None) -> tuple[dict, int]:
     """The correction's answer ``(json, status)``; the person's right was checked by the route.
+    ``user`` is who corrected it, for the day's history.
     Flask's ``correct_previous_deposit`` and ``correct_deposit``, one answer."""
     day = date.fromisoformat(correction["date"])
     amount: Decimal = correction["amount"]
@@ -286,7 +321,14 @@ def correct_deposit(entity_id, correction: dict) -> tuple[dict, int]:
                                   f"are not configured: {', '.join(missing)}. Configure them in Settings → Petty "
                                   "Cash before correcting this deposit.")}, 409
         if amount > previous:
-            return {"error": LARGER}, 400
+            if previous <= 0:
+                return {"error": NO_DEPOSIT}, 400
+            on_hand = cash_on_hand(report)
+            if amount > on_hand:
+                return {"error": ("The deposit can't be more than the cash on hand. "
+                                  f"Enter {_money(report, on_hand)} or less.")}, 400
+            if (till_total(report) or Decimal("0.00")) - (amount - previous) < 0:
+                return {"error": TILL_SHORT}, 400
 
         if report.status == "draft":
             # Flask's correction only ever wrote a submitted report and answered success without
@@ -295,7 +337,7 @@ def correct_deposit(entity_id, correction: dict) -> tuple[dict, int]:
                            entity_id, day)
             updated = report
         else:
-            updated = _apply(report.id, amount)
+            updated = _apply(report.id, amount, user)
         logger.info("Deposit correction: report %s deposit %s -> %s", updated.id, previous, amount)
 
         xero_status, xero_message = "skipped", None
@@ -309,6 +351,7 @@ def correct_deposit(entity_id, correction: dict) -> tuple[dict, int]:
             if not ok:
                 xero_message = detail or ("Database updated but Xero deposit could not be reversed/updated. "
                                           "Please verify in Xero.")
+                _xero_not_updated(updated.id, user, xero_message)
     except Exception:
         logger.exception("Deposit correction failed for company %s on %s", entity_id, day)
         return {"error": FAILED}, 500

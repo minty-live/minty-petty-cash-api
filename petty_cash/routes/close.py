@@ -22,17 +22,17 @@ from ninja import Router
 from core.exceptions import Refused
 from core.policy import Permission, can_view_report, has_permission
 from petty_cash.days import parse_day, today
-from petty_cash.money import cents, out
+from petty_cash.money import cents, out, out_or_none
 from petty_cash.routes._input import BAD_DATE, json_body, query_day, require_edit
 from petty_cash.services.cash import expected_cash
 from petty_cash.services.report_actions import was_published
 from petty_cash.services.report_page import report_facts, updated_after_publish
 from petty_cash.services.reports import (
-    actual_cash_total,
     currency_code,
     draft_payload,
     find_draft,
     submitted_report_for,
+    till_total,
 )
 from petty_cash.services.sales import (
     CASH_VALUE_NAME,
@@ -127,7 +127,8 @@ def close_page(request):
         "cash": {
             "bank_deposit": out(draft.bank_deposit),
             "expected": out(expected_cash(draft)),
-            "counted": out(actual_cash_total(draft)),
+            "counted": out(till_total(draft)),
+            "deposit_correction": out_or_none(draft.deposit_correction),
             "safe_box": out(draft.safe_box_balance),
             "difference": {"amount": out(draft.discrepancy_amount), "kind": str(draft.discrepancy_type or "none"),
                            "reason": draft.discrepancy_reason or ""},
@@ -183,7 +184,7 @@ def report_outcome(request, report_id: str):
         "submitted_at": _iso(facts["submitted_at"]),
         "submitted_by": facts["submitted_by"],
         **report_totals(report),
-        "cash_counted": out((actual_cash_total(report) or Decimal("0.00")) + cents(report.safe_box_balance)),
+        "cash_counted": out((till_total(report) or Decimal("0.00")) + cents(report.safe_box_balance)),
         "difference": {"amount": out(report.discrepancy_amount), "kind": str(report.discrepancy_type or "none"),
                        "has_reason": bool((report.discrepancy_reason or "").strip())},
         "xero": {"publishing_status": facts["publishing_status"], "published_at": _iso(facts["published_at"]),

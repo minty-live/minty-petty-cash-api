@@ -40,7 +40,7 @@ from petty_cash.money import out
 from petty_cash.routes.close import _iso
 from petty_cash.routes.report import _report
 from petty_cash.services import petty_cash_report_csv, report_csv
-from petty_cash.services.history import STATUS_FILTERS, report_history
+from petty_cash.services.history import STATUS_FILTERS, changes_since_publish, report_history
 from petty_cash.services.publish_reasons import publish_history
 from petty_cash.services.report_actions import was_published
 from petty_cash.services.report_page import report_status, updated_after_publish
@@ -101,6 +101,7 @@ def history(request):
     removable = recorded_reports([r.id for r in data["reports"]], current_org(entity_id))
     latest_id = data["latest_report_id"]
     last = last_submitted(entity_id)  # a draft dated before it is stale: deletable, never latest
+    changes = changes_since_publish(data["reports"])  # the Updated badge's (i), one query
 
     rows = []
     for report in data["reports"]:
@@ -129,6 +130,8 @@ def history(request):
             "was_published": was_published(report),
             # changed since it went to Xero (its badge says so): a publish warns (owner, 2026-12-01)
             "updated_after_publish": updated_after_publish(report),
+            # what changed since that publish, for the Updated badge's (i); null on any other row
+            "changes": changes.get(str(report.id)),
             "xero_removable": str(report.id) in removable,  # a delete takes its entries out of Xero
             "permissions": {
                 "edit": latest and not draft and may_edit(report),

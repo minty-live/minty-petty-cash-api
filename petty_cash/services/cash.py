@@ -136,7 +136,8 @@ def _apply_count(report: Report, user, counts: dict, safe_box, reason: str, acti
             raise CashRefused("Enter each count as a whole number of 0 or more.", field=str(d.cash_id))
         quantities[d.cash_id] = quantity
         counted += d.value * quantity
-    counted = cents(counted)
+    # the till: the counts plus the Cash Count's Adjustment (a reopened day whose deposit was corrected)
+    counted = cents(counted + cents(report.deposit_correction))
 
     amount = difference(report, counted, safe_box)
     kind = difference_kind(amount)

@@ -15,7 +15,7 @@ from minty_db.models import (
 from petty_cash.days import hk
 from petty_cash.money import cents
 from petty_cash.services import chart_view
-from petty_cash.services.reports import actual_cash_total
+from petty_cash.services.reports import till_total
 
 
 def _submitter(report: Report) -> str | None:
@@ -85,9 +85,9 @@ def report_status(report: Report) -> tuple[str, str]:
 
 
 def cash_summary(report: Report):
-    """``(counted, counted + safebox)``, both None when the report was never counted (Flask's
-    ``cash_denominations.cash_summary``)."""
-    total = actual_cash_total(report)
+    """``(till, till + safebox)``, both None when the report was never counted (Flask's
+    ``cash_denominations.cash_summary``). The till includes the Cash Count's Adjustment."""
+    total = till_total(report)
     if total is None:
         return None, None
     return total, total + cents(report.safe_box_balance)
