@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import timedelta
+from datetime import UTC, timedelta
 
 import pytest
 from minty_db.enums import EntityRole
@@ -277,9 +277,9 @@ def test_edit_details_needs_the_report_edit_right(client, shop, flask):
 def test_an_updated_row_says_what_changed_since_its_publish(client, shop, flask):
     """The Updated badge's (i) (owner, 2026-12-07): the changes since the last publish, newest first,
     each with who and when - as sentences the app shows as they are. Five at most, then how many more."""
-    from datetime import datetime, timezone as tz
+    from datetime import datetime
 
-    published_at = datetime(2026, 10, 13, 10, 0, tzinfo=tz.utc)
+    published_at = datetime(2026, 10, 13, 10, 0, tzinfo=UTC)
     edited = _older(shop, days_back=0, xero_integrated=False, publishing_status="completed",
                     published_at=published_at)
     clean = _older(shop, days_back=1, xero_integrated=True, publishing_status="completed",
@@ -317,10 +317,10 @@ def test_an_updated_row_says_what_changed_since_its_publish(client, shop, flask)
 
 
 def test_the_deposit_correction_reads_as_a_sentence(client, shop, flask):
-    from datetime import datetime, timezone as tz
+    from datetime import datetime
 
     edited = _older(shop, days_back=0, xero_integrated=False, publishing_status="completed",
-                    published_at=datetime(2026, 10, 13, 10, 0, tzinfo=tz.utc))
+                    published_at=datetime(2026, 10, 13, 10, 0, tzinfo=UTC))
     ReportHistory.objects.create(id=uuid.uuid4(), report_id=edited.id, user_id=shop.owner.id, action="updated",
                                  field_changed="deposit_correction", old_value="HKD 1,000.00",
                                  new_value="HKD 500.00 (Adjustment +500.00)")
