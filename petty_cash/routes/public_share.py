@@ -6,7 +6,8 @@ database alone.
 UNAUTHENTICATED: the ONE operation with ``auth=None`` (the API's default is the bearer door,
 ``config/urls.py``); ``petty_cash/tests/test_public_share.py`` pins that it is the only one besides
 the OpenAPI document. It answers only what the shared page shows: the company's name, the day, the
-status pill, the KPIs, sales by method, the expense lines (item, supplier, amount, receipt names -
+status pill, the KPIs, sales by method with the day before's total and the 30 days' totals (Compared
+to Yesterday, Sales History), the expense lines (item, supplier, amount, receipt names -
 no description, no receipt id or file access), the cash with the difference and its reason, the
 closing balance, who submitted it and when, and when the link expires.
 
@@ -32,7 +33,7 @@ from ninja import Router
 
 from core.exceptions import FAILED
 from petty_cash.money import cents, out
-from petty_cash.routes.close import _iso
+from petty_cash.routes.close import _iso, _sales_history
 from petty_cash.routes.expenses import lines_payload
 from petty_cash.routes.report import report_figures
 from petty_cash.services.expenses import lines
@@ -84,6 +85,8 @@ def shared_payload(link, entity, report) -> dict:
     label, tone = report_status(report)
     figures = report_figures(report, entity_id)
     expense_lines = list(lines(report.id))
+    # "Compared to Yesterday" and "Sales History", as the Daily Report and Flask's shared page drew them
+    history, yesterday = _sales_history(entity_id, report.transaction_date, report.total_sales)
     return {
         "company_name": entity.name,
         "transaction_date": report.transaction_date.isoformat(),
@@ -98,7 +101,7 @@ def shared_payload(link, entity, report) -> dict:
         # sale_id is the company's own row: the page needs the name, kind and amount alone
         "sales": {**figures["sales"], "methods": [
             {"name": m["name"], "value_name": m["value_name"], "type": m["type"], "amount": m["amount"]}
-            for m in figures["sales"]["methods"]]},
+            for m in figures["sales"]["methods"]], "yesterday_total": yesterday, "history": history},
         "expenses": {
             "lines": [{"item": line["item"], "supplier_name": line["supplier"]["name"] if line["supplier"] else None,
                        "amount": line["amount"], "receipts": [{"name": r["name"]} for r in line["receipts"]]}

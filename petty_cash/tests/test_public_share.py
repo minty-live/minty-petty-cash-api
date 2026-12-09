@@ -23,7 +23,7 @@ from minty_db.models import (
 )
 
 from petty_cash.services.share import share_token, verify_share_token
-from petty_cash.tests.conftest import WEB, headers, url
+from petty_cash.tests.conftest import WEB, headers, make_report, url
 from petty_cash.tests.test_close import D3, _ready, _submit
 
 pytestmark = pytest.mark.django_db
@@ -102,7 +102,7 @@ def test_anyone_with_the_link_reads_the_day_and_nothing_more(shop, shared):
     assert (day["status"], day["status_label"], day["status_tone"]) == ("submitted", "Submitted", "info")
     assert day["submitted_by"] == "Olive Owner" and day["submitted_at"]
     assert day["kpis"] == {"total_sales": 0, "total_expenses": 15, "cash_position": 55}
-    assert set(day["sales"]) == {"methods", "cash", "total", "groups"}
+    assert set(day["sales"]) == {"methods", "cash", "total", "groups", "yesterday_total", "history"}
     assert day["sales"]["groups"] == "electronic_delivery"
     assert day["expenses"] == {
         "lines": [{"item": "Advertising", "supplier_name": None, "amount": 15, "receipts": [{"name": "lunch.jpg"}]}],
@@ -116,6 +116,19 @@ def test_anyone_with_the_link_reads_the_day_and_nothing_more(shop, shared):
     assert not [k for k in keys if k.split(".")[-1] in {"id", "sale_id", "report_id", "key", "mime_type"}
                 or k.endswith("_id") or k.split(".")[0] in {"permissions", "options"}], keys
     assert str(shop.entity.id) not in resp.content.decode()
+
+
+def test_the_shared_day_compares_with_the_day_before_as_the_report_does(shop, shared):
+    """Flask's shared page drew "Compared to Yesterday" with its percentage and Sales History."""
+    _report, body = shared
+    make_report(shop.entity, D3 - timedelta(days=1), created_by=shop.owner.id, opening_balance=0,
+                closing_balance=100, completed_sections=["submitted"], total_sales=40)
+
+    sales = _read(body["path"]).json()["sales"]
+
+    assert sales["yesterday_total"] == 40
+    assert len(sales["history"]) == 30 and sales["history"][-1] == {"date": D3.isoformat(), "total": 0}
+    assert sales["history"][-2] == {"date": (D3 - timedelta(days=1)).isoformat(), "total": 40}
 
 
 def test_the_answer_is_never_cached_or_leaked_by_referrer(shared):
