@@ -58,7 +58,7 @@ EXPORT_REFUSALS = {
     "order": "The start date is after the end date. Choose a start on or before the end.",
     "too_long": "The range is longer than a year. Choose 366 days or fewer.",
 }
-NO_EXPORT_ACCESS = "You don't have permission to export this company's reports."
+NO_EXPORT_ACCESS = "You don't have permission to export this entity's reports."
 NOTHING_TO_EXPORT = "There are no submitted reports between those dates. Choose another range."
 NOTHING_SUBMITTED = "There are no submitted reports to export yet."
 

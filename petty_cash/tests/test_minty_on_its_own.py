@@ -112,7 +112,8 @@ def test_publishing_is_refused_before_any_xero_call(client, minty, monkeypatch):
     monkeypatch.setattr(pub, "xero_token", lambda entity_id: (_ for _ in ()).throw(AssertionError("asked Xero")))
     report = make_report(minty.entity, dt.date(2026, 11, 2), created_by=minty.owner.id)
     resp = client.post(url(minty.entity.id, f"/reports/{report.id}/publish"), headers=headers(minty.owner.id))
-    assert (resp.status_code, resp.json()) == (409, {"error": pub.NOT_IN_XERO})
+    assert (resp.status_code, resp.json()) == (409, {"error": (
+        "This entity keeps its books in Minty and isn't connected to Xero, so there's nowhere to publish to.")})
 
 
 def test_the_rule_reads_setup_mode_and_the_org(shop):

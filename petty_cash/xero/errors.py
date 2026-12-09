@@ -50,8 +50,8 @@ XERO_HAS_PAYMENT = (
 # organisation that doesn't use it refuses. Xero can't change its base currency, so the sentence
 # points at Minty's.
 XERO_CURRENCY = (
-    "Xero doesn't use this company's currency. Disconnect Xero in Settings, change the "
-    "company's currency to your Xero organisation's, then connect again"
+    "Xero doesn't use this entity's currency. Disconnect Xero in Settings, change the "
+    "entity's currency to your Xero organisation's, then connect again"
 )
 
 

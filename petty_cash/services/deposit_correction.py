@@ -272,7 +272,7 @@ def correct_in_xero(entity_id, report: Report, previous: Decimal, new: Decimal) 
     if not currency:
         # Never a silent HKD: a company with no currency is held at Setup Required (the money rule).
         logger.error("Deposit correction: company %s has no currency; nothing posted to Xero", entity_id)
-        return False, "This company has no currency chosen, so nothing was posted to Xero"
+        return False, "This entity has no currency chosen, so nothing was posted to Xero"
 
     stamp = day.strftime("%Y%m%d")
     reversed_, why = _post_transfer(token, day, bank, petty, previous, f"MT{stamp}DepositReversal", currency)

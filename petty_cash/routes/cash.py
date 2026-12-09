@@ -179,7 +179,7 @@ def save_cash_count_step(request):
     counts = {}
     for cash_id, quantity in raw_counts.items():
         if cash_id not in known:
-            raise Refused("One of those denominations isn't used by this company. Reload the page to see them.", 422)
+            raise Refused("One of those denominations isn't used by this entity. Reload the page to see them.", 422)
         if isinstance(quantity, bool) or not isinstance(quantity, int) or not 0 <= quantity <= MAX_COUNT:
             raise Refused("Enter each count as a whole number of 0 or more.", 422, field=cash_id)
         counts[cash_id] = quantity

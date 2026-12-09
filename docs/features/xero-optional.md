@@ -14,7 +14,7 @@ again.
 | Setup Required (`GET /home`, `xero_settings.missing_slots`) | Only the five accounts daily closing uses, named as onboarding's step 4.5 names them: _Petty cash_, _Bank you deposit into_, _Cash sales_, _Paid personally_, _Cash difference_. The three Xero contacts are not asked for, and the discrepancy bank follows the petty cash account. Onboarding lets a company go live with one missing; this is where it is asked again, before the first closing |
 | Accounts and suppliers on the expense screens (`GET /reports/expenses`, the report page's options, the receipt reader, the line saves and edits) | Each is named by `expenses.public_id`: its Xero id, or its own id when it is Minty's alone. `find_account` / `find_supplier` take either |
 | `POST /suppliers` | Kept in Minty (`xero_contact_sync` with no Xero id, `source = 'user'`), with no Xero call. A name the company already has, ignoring case and spaces, is that supplier, not a second one |
-| `POST /reports/{id}/publish` | 409 _This company keeps its books in Minty and isn't connected to Xero, so there's nowhere to publish to._ - before any Xero call |
+| `POST /reports/{id}/publish` | 409 _This entity keeps its books in Minty and isn't connected to Xero, so there's nowhere to publish to._ - before any Xero call |
 
 **The publish writes what it sent** (`publish._snapshot`, on every completed publish, for every
 company): each expense line's `published_account_code` / `published_account_name` and

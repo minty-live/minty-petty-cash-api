@@ -70,7 +70,7 @@ router = Router()
 logger = logging.getLogger(__name__)
 
 # Owner 2026-10-21: never a silent "$" - a company with no currency picks one before any report.
-NO_CURRENCY = "No currency is selected for this company. Choose one in Settings, under General, to start a report."
+NO_CURRENCY = "No currency is selected for this entity. Choose one in Settings, under General, to start a report."
 
 
 def opening_payload(entity_id, selected) -> dict:

@@ -215,7 +215,7 @@ def test_it_needs_the_company_wide_view(client, books):
     UserEntity.objects.create(user_id=base.id, entity_id=books.entity.id, role=EntityRole.ENTITY_BASE, approved=True)
     resp = _get(client, books.entity, base, **_range())
     assert resp.status_code == 403 and resp.json() == {
-        "error": "You don't have permission to export this company's reports."}
+        "error": "You don't have permission to export this entity's reports."}
 
     cashier = make_user("cashier@test.com", first_name="Cass")
     UserEntity.objects.create(user_id=cashier.id, entity_id=books.entity.id, role=EntityRole.CASHIER, approved=True)

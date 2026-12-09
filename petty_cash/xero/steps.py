@@ -66,7 +66,7 @@ def _amount(value) -> float:
 #: fails rather than go to Xero without its contact.
 CONTACT_NOT_IN_XERO = "Xero couldn't find or add the contact {name}, please try again"
 #: Never a silent currency: an entry without one is booked in Xero's own (2026-11-24).
-NO_CURRENCY = "the company's currency is not chosen"
+NO_CURRENCY = "the entity's currency is not chosen"
 #: Never a silent account (the user, 2026-11-24): a line once went to Xero as account 200 when its
 #: account had no Xero code (none yet, or a name in Xero's code field - longer than Xero's 10).
 NO_XERO_CODE = "{name} has no Xero code yet. Match it to a Xero account in Settings, then publish again."

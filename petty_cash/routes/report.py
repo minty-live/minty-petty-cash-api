@@ -294,7 +294,7 @@ def edit_report_line(request, report_id: str, line_id: str):
 def publish(request, report_id: str):
     report = _report(request, report_id)
     if not has_permission(request.auth_user, Permission.REPORT_PUBLISH, request.company.id):
-        raise Refused("You don't have permission to publish reports for this company.", 403)
+        raise Refused("You don't have permission to publish reports for this entity.", 403)
     try:
         answer = start_publish(request.company.id, report, request.auth_user)
     except PublishRefused as refused:

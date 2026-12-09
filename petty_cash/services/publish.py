@@ -77,7 +77,7 @@ XERO_UNANSWERED = "Xero didn't answer just now. Mind trying again in a moment?"
 NO_TOKEN_SERVICE = "I couldn't reach Xero to start the publish. Try again in a moment."
 INCOMPLETE = "Xero settings incomplete. Please configure entity settings first."
 #: A company keeping its books in Minty with no Xero organisation (Xero optional, 2026-11-10).
-NOT_IN_XERO = "This company keeps its books in Minty and isn't connected to Xero, so there's nowhere to publish to."
+NOT_IN_XERO = "This entity keeps its books in Minty and isn't connected to Xero, so there's nowhere to publish to."
 #: Connecting Xero later (Settings Phase 2, 2026-11-11): signed in, the accounts not matched yet.
 STILL_MATCHING = ("Finish matching your accounts to Xero first (Settings, under Integration), then publish.")
 #: Phase 3 of the matching (owner, 2026-11-12): an open matching for these holds every publish; a
@@ -91,8 +91,8 @@ STALE_ACCOUNT = ("{name} ({code}) isn't matched to your Xero organisation. Match
 ARCHIVED_ACCOUNT = ("{name} ({code}) is archived in Xero. Please check it in Xero, then map this account to the one you want to "
                     "use (Settings, under General), and publish again.")
 #: The organisation's base currency isn't the company's (2026-11-24): nothing is sent.
-CURRENCY_MISMATCH = ("Xero uses {xero} for {org}, but this company uses {minty} in Minty, so nothing was sent. "
-                     "Disconnect Xero in Settings, change the company's currency to {xero}, then connect again.")
+CURRENCY_MISMATCH = ("Xero uses {xero} for {org}, but this entity uses {minty} in Minty, so nothing was sent. "
+                     "Disconnect Xero in Settings, change the entity's currency to {xero}, then connect again.")
 CONNECTIONS_URL = "https://api.xero.com/connections"
 #: Asking Xero about an archived account holds the Publish click: short.
 ACCOUNT_TIMEOUT = (5, 15)

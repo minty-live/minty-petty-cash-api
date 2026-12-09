@@ -96,7 +96,7 @@ def _valid_save(body, value_names: dict) -> dict:
     for value_name, value in raw.items():
         if value_name not in value_names:
             raise Refused(
-                "One of those sales methods isn't switched on for this company. Reload the page to see its methods.", 422
+                "One of those sales methods isn't switched on for this entity. Reload the page to see its methods.", 422
             )
         typed = cents(0) if value is None else amount(value)
         if typed is None:

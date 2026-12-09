@@ -23,7 +23,7 @@ from petty_cash.services.deposit_correction import correct_deposit, valid_correc
 
 router = Router()
 
-NOT_ALLOWED = "You don't have permission to change this company's reports."
+NOT_ALLOWED = "You don't have permission to change this entity's reports."
 
 
 def home_payload(entity_id: str, person) -> dict:

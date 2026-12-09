@@ -268,8 +268,8 @@ def test_a_xero_organisation_in_another_currency_is_refused_before_anything_is_s
     resp = _publish(client, mapped, report.id)
 
     assert resp.status_code == 409
-    assert resp.json() == {"error": "Xero uses USD for Acme Ltd, but this company uses HKD in Minty, so nothing was "
-                                    "sent. Disconnect Xero in Settings, change the company's currency to USD, then "
+    assert resp.json() == {"error": "Xero uses USD for Acme Ltd, but this entity uses HKD in Minty, so nothing was "
+                                    "sent. Disconnect Xero in Settings, change the entity's currency to USD, then "
                                     "connect again."}
     assert threads == [] and Report.objects.get(id=report.id).publishing_status != "publishing"
     assert [(m, p) for m, p, _ in xero.calls if m != "GET"] == []
@@ -362,7 +362,7 @@ def test_a_person_without_the_publish_right_is_403(client, mapped, xero, threads
     report, *_ = _full_day(mapped)
     resp = _publish(client, mapped, report.id, user=cashier)
     assert resp.status_code == 403
-    assert resp.json() == {"error": "You don't have permission to publish reports for this company."}
+    assert resp.json() == {"error": "You don't have permission to publish reports for this entity."}
     assert xero.calls == [] and threads == []
 
 
@@ -477,7 +477,7 @@ def test_no_currency_fails_the_transfers_with_a_reason_never_a_silent_hkd(mapped
     report = _run(mapped, _report(mapped, bank_deposit=150))
     assert report.publishing_status == "failed" and xero.sent("POST", "BankTransfers") == []
     failure = ReportHistory.objects.get(report_id=report.id, action="publish_failed")
-    assert [i["text"] for i in json.loads(failure.new_value)] == ["Deposit — the company's currency is not chosen"]
+    assert [i["text"] for i in json.loads(failure.new_value)] == ["Deposit — the entity's currency is not chosen"]
 
 
 def test_no_currency_sends_no_expense_or_sales_either(mapped, xero):
@@ -489,7 +489,7 @@ def test_no_currency_sends_no_expense_or_sales_either(mapped, xero):
     assert xero.sent("POST", "BankTransactions") == [] and xero.sent("PUT", "Invoices") == []
     failure = ReportHistory.objects.get(report_id=report.id, action="publish_failed")
     texts = [i["text"] for i in json.loads(failure.new_value)]
-    assert len(texts) == 2 and all(t.endswith("the company's currency is not chosen") for t in texts)
+    assert len(texts) == 2 and all(t.endswith("the entity's currency is not chosen") for t in texts)
 
 
 # ---- failures --------------------------------------------------------------------------------
@@ -900,6 +900,8 @@ def test_xero_refusing_the_currency_says_what_to_change(message):
 
     body = json.dumps({"Elements": [{"ValidationErrors": [{"Message": message}]}]})
     assert translate_xero_error(400, body, subject="account") == XERO_CURRENCY
+    assert XERO_CURRENCY == ("Xero doesn't use this entity's currency. Disconnect Xero in Settings, change the "
+                             "entity's currency to your Xero organisation's, then connect again")
 
 
 def test_a_supplier_of_an_older_organisation_is_not_refused(client, mapped, xero, threads):

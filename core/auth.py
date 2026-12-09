@@ -51,10 +51,10 @@ MODULE_TOKEN_CLAIM = "billing"
 #: Seconds of clock disagreement tolerated with the minting host, as the other Django APIs allow.
 CLOCK_SKEW_LEEWAY_SECONDS = 60
 
-NO_COMPANY = "You don't have access to that company."
-ONBOARDING = "This company is still setting up. Finish setting it up to use Petty Cash."
+NO_COMPANY = "You don't have access to that entity."
+ONBOARDING = "This entity is still setting up. Finish setting it up to use Petty Cash."
 NO_MODULE = (
-    "Petty Cash isn't switched on for this company. An admin can turn it on in the company's modules."
+    "Petty Cash isn't switched on for this entity. An admin can turn it on in the entity's modules."
 )
 TRIAL_ENDED = "Your Petty Cash free trial has ended. An admin can subscribe in Module & Subscription."
 #: The module refusal's code - minty-petty-cash-web shows its trial-ended dialog on it, never a toast.

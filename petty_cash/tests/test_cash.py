@@ -355,7 +355,9 @@ def test_the_companys_settings_switch_off_and_reorder_without_touching_the_catal
 
     assert values == [0.1, 500, 100, 50, 20, 10, 5, 2, 1, 0.5, 0.2]
     assert CashInfo.objects.get(id=notes[0.1]).display_order == 12
-    assert _put(client, shop, "cash-count", {"counts": {notes[1000]: 1}}).status_code == 422
+    resp = _put(client, shop, "cash-count", {"counts": {notes[1000]: 1}})
+    assert resp.status_code == 422
+    assert resp.json()["error"] == "One of those denominations isn't used by this entity. Reload the page to see them."
 
 
 def test_another_currencys_denominations_are_not_the_companys(shop, notes):

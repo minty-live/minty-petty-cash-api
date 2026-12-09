@@ -304,6 +304,7 @@ def test_a_cashier_may_not_correct_a_deposit(client, shop, day, xero):
     UserEntity.objects.create(user_id=cashier.id, entity_id=shop.entity.id, role=EntityRole.CASHIER, approved=True)
     resp = _post(client, shop, user=cashier)
     assert resp.status_code == 403
+    assert resp.json() == {"error": "You don't have permission to change this entity's reports."}
     assert Report.objects.get(id=day[0].id).bank_deposit == Decimal("5000.00")
 
 
@@ -350,7 +351,7 @@ def test_the_transfers_are_in_the_companys_currency_never_a_silent_hkd(client, s
     Report.objects.filter(id=report.id).update(bank_deposit=3000, publishing_status="completed")
     Entity.objects.filter(id=shop.entity.id).update(currency_id=None)
     body = _post(client, shop, {**BODY, "amount": 1000}).json()
-    assert body["message"] == ("Local report updated, but Xero sync failed: This company has no currency chosen, "
+    assert body["message"] == ("Local report updated, but Xero sync failed: This entity has no currency chosen, "
                                "so nothing was posted to Xero")
     assert xero.posted == []
 

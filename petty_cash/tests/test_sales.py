@@ -199,8 +199,8 @@ def test_with_no_draft_the_save_goes_back_to_opening(client, shop, methods):
     ({"cash_sales": "12"}, "Enter the cash sales as an amount of 0 or more."),
     ({"amounts": {"visa_sales": -3}}, "Enter the Visa sales as an amount of 0 or more."),
     ({"amounts": {"visa_sales": 100_000_000_000}}, "Enter the Visa sales as an amount of 0 or more."),
-    ({"amounts": {"cash_sales": 3}}, "isn't switched on for this company"),
-    ({"amounts": {"made_up_sales": 3}}, "isn't switched on for this company"),
+    ({"amounts": {"cash_sales": 3}}, "isn't switched on for this entity"),
+    ({"amounts": {"made_up_sales": 3}}, "isn't switched on for this entity"),
     ({"amounts": [1]}, "Send the amounts as one per sales method."),
     ({"action": "later"}, "Choose Save & Next or Save & Exit."),
 ])

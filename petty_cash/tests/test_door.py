@@ -152,7 +152,7 @@ def test_a_company_they_do_not_belong_to_is_refused(client, shop):
     resp = _get(client, shop.entity.id, headers(stranger.id))
 
     assert resp.status_code == 403
-    assert resp.json() == {"error": "You don't have access to that company."}
+    assert resp.json() == {"error": "You don't have access to that entity."}
 
 
 def test_the_token_names_no_company_the_address_does(client, shop):
@@ -177,7 +177,7 @@ def test_an_archived_company_is_refused_as_no_company(client, shop):
     for person in (shop.owner, admin):
         resp = _get(client, shop.entity.id, headers(person.id))
         assert resp.status_code == 403
-        assert resp.json() == {"error": "You don't have access to that company."}
+        assert resp.json() == {"error": "You don't have access to that entity."}
 
 
 @pytest.mark.parametrize("bad", ["not-a-uuid", "00000000-0000-4000-8000-000000000000"])
@@ -185,7 +185,7 @@ def test_an_address_that_is_no_company_is_refused(client, shop, bad):
     resp = _get(client, bad, headers(shop.owner.id))
 
     assert resp.status_code == 403
-    assert resp.json() == {"error": "You don't have access to that company."}
+    assert resp.json() == {"error": "You don't have access to that entity."}
 
 
 def test_a_company_still_onboarding_is_a_409(client, db):
@@ -196,7 +196,7 @@ def test_a_company_still_onboarding_is_a_409(client, db):
 
     assert resp.status_code == 409
     assert resp.json() == {
-        "error": "This company is still setting up. Finish setting it up to use Petty Cash."
+        "error": "This entity is still setting up. Finish setting it up to use Petty Cash."
     }
 
 
@@ -208,7 +208,7 @@ def test_petty_cash_switched_off_is_refused(client, db):
 
     assert resp.status_code == 403
     assert resp.json() == {
-        "error": "Petty Cash isn't switched on for this company. An admin can turn it on in the company's modules.",
+        "error": "Petty Cash isn't switched on for this entity. An admin can turn it on in the entity's modules.",
         "code": "module_off",
         "reason": "module_off",
     }

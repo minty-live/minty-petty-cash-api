@@ -26,7 +26,7 @@ logger = logging.getLogger("petty-cash-api")
 
 TYPES = ("electronic", "delivery")
 
-NOT_FOUND = "That sales method isn't on this company's list."
+NOT_FOUND = "That sales method isn't on this entity's list."
 PICK_OFFERED = "Pick one of the methods offered, or type a new name."
 
 
