@@ -380,3 +380,16 @@ def test_a_live_company_also_offers_its_minty_made_contacts_and_saves_one(client
     resp = call(client, lists, "put", "/settings/xero/mapping", {**MAPPING, "cashsale_contact": str(own.id)})
     assert resp.status_code == 200, resp.json()
     assert EntityPettycashSettings.objects.get(entity_id=lists.entity.id).cash_sale_contact_id == own.id
+
+
+def test_a_code_several_accounts_share_is_listed_once_and_ticked_if_any_is(client, lists, xero):
+    """The owner, 2026-12-09: several accounts may share one Xero account (and so its code)."""
+    second = AccountInfo.objects.create(entity_id=lists.entity.id, type="EXPENSE", name="Bank Fees", xero_code="404",
+                                        xero_account_id="acc-fee", status="ACTIVE", code="6120")
+    EntityAccountXero.objects.create(account_id=second.id, name="Bank Fees", type="EXPENSE", xero_account_id="acc-fee",
+                                     is_active=True)
+
+    body = call(client, lists, "get", "/settings/xero").json()
+
+    assert body["account_codes"] == [{"code": "400", "name": "Advertising", "selected": True},
+                                     {"code": "404", "name": "Bank Fees", "selected": True}]

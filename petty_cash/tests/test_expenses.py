@@ -851,3 +851,43 @@ def test_an_edit_that_makes_a_duplicate_asks_too_and_a_line_is_never_its_own(cli
     assert told.status_code == 200
     lone, _attachment = _line(shop, draft, s3, amount="7.00")
     assert _edit(client, shop, lone.id, description="New words").status_code == 200
+
+
+# --- several accounts on one Xero account (the owner, 2026-12-09) --------------------------------------
+
+
+def _shared(shop):
+    """A second account on Advertising's Xero account (acc-0001), made after it: both on for Petty Cash."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    AccountInfo.objects.filter(xero_account_id="acc-0001").update(created_at=timezone.now() - timedelta(days=3))
+    second = AccountInfo.objects.create(entity_id=shop.entity.id, xero_account_id="acc-0001", xero_code="400",
+                                        name="Advertising", code="6110", type="EXPENSE", status="ACTIVE")
+    EntityAccountXero.objects.create(account_id=second.id, name="Advertising", type="EXPENSE", is_active=True)
+    return AccountInfo.objects.exclude(id=second.id).get(xero_account_id="acc-0001"), second
+
+
+def test_a_xero_account_two_accounts_share_is_offered_once_and_a_new_line_takes_the_oldest(
+        client, shop, lists, s3):
+    main, _second_row = _shared(shop)
+    _draft(shop)
+    assert _get(client, shop).json()["accounts"] == [{"id": "acc-0001", "code": "400", "name": "Advertising"}]
+
+    resp = _add(client, shop)
+
+    assert resp.status_code == 201, resp.content
+    assert ReportExpense.objects.get().account_id == main.id
+
+
+def test_an_old_line_on_a_shared_xero_account_keeps_its_own_account(client, shop, lists, s3):
+    draft = _draft(shop)
+    line, _ = _line(shop, draft, s3)
+    _main, second = _shared(shop)
+    ReportExpense.objects.filter(id=line.id).update(account_id=second.id)
+
+    resp = _edit(client, shop, line.id, amount="20.00", account_id="acc-0001")
+
+    assert resp.status_code == 200, resp.content
+    assert ReportExpense.objects.get(id=line.id).account_id == second.id

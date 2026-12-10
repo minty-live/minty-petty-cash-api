@@ -50,7 +50,7 @@ from petty_cash.routes.close import _iso, _sales_history, report_totals
 from petty_cash.routes.expenses import _company_line, lines_payload
 from petty_cash.services.cash import expected_cash
 from petty_cash.services.denominations import denominations_payload
-from petty_cash.services.expenses import expense_accounts, lines, public_id, suppliers
+from petty_cash.services.expenses import lines, picker_accounts, public_id, suppliers
 from petty_cash.services.publish import PublishRefused, start_publish
 from petty_cash.services.publish_reasons import publish_reasons
 from petty_cash.services.report_actions import (
@@ -201,7 +201,7 @@ def report_payload(request, report: Report) -> dict:
         "options": {
             "suppliers": [{"id": public_id(c), "name": c.name} for c in suppliers(entity_id)],
             "accounts": [{"id": public_id(a), "code": a.xero_code or "", "name": a.name}
-                         for a in expense_accounts(entity_id)],
+                         for a in picker_accounts(entity_id)],
         } if edit_details else None,
     }
 

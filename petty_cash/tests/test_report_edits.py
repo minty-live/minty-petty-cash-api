@@ -303,6 +303,21 @@ def test_fixed_a_new_account_renames_the_line(client, shop, day):
     assert resp.json()["expenses"]["lines"][0]["account"] == {"id": "acc-0003", "code": "404", "name": "Bank Fees"}
 
 
+def test_fixed_a_line_on_a_shared_xero_account_keeps_its_own_account(client, shop, day):
+    """The owner, 2026-12-09: several accounts may share one Xero account; sending the line's own Xero
+    account back leaves it on its own account, not the group's main."""
+    report, line = day
+    newer = AccountInfo.objects.create(entity_id=shop.entity.id, xero_account_id="acc-0001", xero_code="400",
+                                       name="Advertising", code="6110", type="EXPENSE", status="ACTIVE")
+    EntityAccountXero.objects.create(account_id=newer.id, name="Advertising", type="EXPENSE", is_active=True)
+    ReportExpense.objects.filter(id=line.id).update(account_id=newer.id)
+
+    resp = _edit_line(client, shop, report.id, line.id, account_id="acc-0001", description="Posters")
+
+    assert resp.status_code == 200, resp.json()
+    assert _line(line).account_id == newer.id
+
+
 @pytest.mark.parametrize("form, message", [
     ({"account_id": "acc-elsewhere"}, "Choose an account code from the list."),
     ({"account_id": "acc-0002"}, "Choose an account code from the list."),  # switched off for Petty Cash

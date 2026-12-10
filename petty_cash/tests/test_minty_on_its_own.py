@@ -317,3 +317,29 @@ def test_an_archived_account_is_no_code_to_offer(client, minty):
     ticked = dict(EntityAccountXero.objects.filter(account_id__in=[old.id, live.id]).values_list("account_id",
                                                                                                 "is_active"))
     assert ticked == {old.id: False, live.id: True}
+
+
+def test_a_xero_account_two_accounts_share_is_offered_once_and_a_slot_keeps_its_own(client, minty):
+    """The owner, 2026-12-09: several accounts may share one Xero account (a company once on Xero, now
+    on its own). The card lists it once, shows the saved slot on it, and saving keeps the slot's account."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    _five(minty.entity)
+    settings_row = EntityPettycashSettings.objects.get(entity_id=minty.entity.id)
+    older = AccountInfo.objects.get(id=settings_row.discrepancy_account_id)
+    AccountInfo.objects.filter(id=older.id).update(xero_account_id="x-480",
+                                                   created_at=timezone.now() - timedelta(days=3))
+    newer = _account(minty.entity, "481", "Cash Over / Short", "EXPENSE", "expense")
+    AccountInfo.objects.filter(id=newer.id).update(xero_account_id="x-480", xero_code="480")
+    EntityPettycashSettings.objects.filter(entity_id=minty.entity.id).update(discrepancy_account_id=newer.id)
+
+    fields = {f["key"]: f for f in _settings(client, minty).json()["mapping"]}
+    discrepancy = fields["discrepancy_account"]
+    assert [o["id"] for o in discrepancy["options"]].count("x-480") == 1
+    assert discrepancy["selected"] == "x-480" and discrepancy["archived"] is False
+
+    body = {k: f["selected"] for k, f in fields.items() if f["kind"] == "account"}
+    assert _save(client, minty, body).status_code == 200
+    assert EntityPettycashSettings.objects.get(entity_id=minty.entity.id).discrepancy_account_id == newer.id

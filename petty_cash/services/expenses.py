@@ -94,11 +94,12 @@ def public_id(row: AccountInfo | XeroContactSync) -> str:
 
 
 def _by_public_id(rows, xero_field: str, value):
-    """The row a screen named (``public_id``), or None."""
+    """The row a screen named (``public_id``), or None. Several accounts may share one Xero account
+    (the owner, 2026-12-09): the oldest - the group's main - is the one named."""
     value = str(value or "").strip()
     if not value:
         return None
-    found = rows.filter(**{xero_field: value}).first()
+    found = rows.filter(**{xero_field: value}).order_by("created_at", "id").first()
     if found is not None:
         return found
     try:
@@ -111,8 +112,29 @@ def find_supplier(entity_id, value) -> XeroContactSync | None:
     return _by_public_id(suppliers(entity_id), "xero_contact_id", value)
 
 
-def find_account(entity_id, value) -> AccountInfo | None:
-    return _by_public_id(expense_accounts(entity_id), "xero_account_id", value)
+def find_account(entity_id, value, keep_id=None) -> AccountInfo | None:
+    """The account a screen named. ``keep_id``: the account a line is on now - kept while the screen
+    still names its Xero account, so an old line on a shared Xero account stays on its own account
+    (the owner, 2026-12-09); a new pick goes to the group's main (``_by_public_id``)."""
+    rows = expense_accounts(entity_id)
+    if keep_id is not None:
+        kept = rows.filter(id=keep_id).first()
+        if kept is not None and public_id(kept) == str(value or "").strip():
+            return kept
+    return _by_public_id(rows, "xero_account_id", value)
+
+
+def picker_accounts(entity_id) -> list[AccountInfo]:
+    """``expense_accounts`` as the pickers offer them: each Xero account once, as its main - the
+    oldest of the accounts sharing it (the owner, 2026-12-09); Minty's own accounts each."""
+    seen: set = set()
+    picked = []
+    for row in expense_accounts(entity_id).order_by("created_at", "id"):
+        key = public_id(row)
+        if key not in seen:
+            seen.add(key)
+            picked.append(row)
+    return picked
 
 
 def suppliers(entity_id):

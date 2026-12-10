@@ -135,7 +135,7 @@ def _account_not_known_bad(entity_id, account_code: str | None) -> bool:
     against the person)."""
     if not account_code:
         return True
-    row = AccountInfo.objects.filter(entity_id=entity_id, xero_code=str(account_code)).first()
+    row = AccountInfo.objects.filter(entity_id=entity_id, xero_code=str(account_code)).order_by("created_at", "id").first()
     return row is None or row.status == "ACTIVE"
 
 

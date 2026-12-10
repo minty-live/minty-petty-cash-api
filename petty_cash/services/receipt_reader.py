@@ -33,7 +33,7 @@ from minty_shared.django import ai_allowance
 from minty_shared.model_input import prepare_for_model
 
 from petty_cash.days import today
-from petty_cash.services.expenses import expense_accounts, public_id, suppliers
+from petty_cash.services.expenses import picker_accounts, public_id, suppliers
 
 logger = logging.getLogger("petty-cash-api")
 
@@ -50,7 +50,7 @@ Reading = ai_prompt.SimpleReading
 
 def build_context(entity_id) -> dict | None:
     """The company's facts and the lists a line can use - the same ``suppliers`` and
-    ``expense_accounts`` the Expenses step offers, so nothing is suggested that cannot then be
+    ``picker_accounts`` the Expenses step offers, so nothing is suggested that cannot then be
     chosen. Sorted so the cached prefix stays byte-stable: accounts by (code, id), suppliers by
     (name, id). None when there is nothing to choose from. Nothing else is sent: no history, no
     totals, no person's data."""
@@ -59,7 +59,7 @@ def build_context(entity_id) -> dict | None:
         return None
     accounts = sorted(
         ({"id": public_id(a), "code": a.xero_code or "", "name": a.name or ""}
-         for a in expense_accounts(entity_id)),
+         for a in picker_accounts(entity_id)),
         key=lambda a: (a["code"], a["id"]),
     )
     contacts = sorted(

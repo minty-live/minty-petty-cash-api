@@ -215,8 +215,18 @@ def account_codes(entity_id) -> list[dict]:
             .filter(account__entity_id=entity_id, account__type__in=COA_INCLUDED_TYPES)
             .exclude(account__status="ARCHIVED").exclude(account__record_status="archived")
             .order_by("account__xero_code"))
-    return [{"code": r.account.xero_code or "", "name": html.unescape(r.account.name or ""), "selected": bool(r.is_active)}
-            for r in rows]
+    # each code once: several accounts may share one Xero account (the owner, 2026-12-09); ticking a code
+    # ticks every account on it (``save_account_codes``), so it is ticked when any of them is
+    listed: dict[str, dict] = {}
+    for r in rows:
+        code = r.account.xero_code or ""
+        entry = listed.get(code) if code else None
+        if entry is None:
+            entry = {"code": code, "name": html.unescape(r.account.name or ""), "selected": bool(r.is_active)}
+            listed[code or str(r.account_id)] = entry
+        else:
+            entry["selected"] = entry["selected"] or bool(r.is_active)
+    return list(listed.values())
 
 
 # ---- the saves -------------------------------------------------------------------------------
@@ -260,6 +270,7 @@ def save_mapping(entity: Entity, values: dict, optional=(), skip=()) -> list[str
     labels of choices that match no stored row, if any - nothing is written then. An ``optional``
     field left empty is cleared; a ``skip`` one (a hidden sales code) is left as it is."""
     resolved, unresolved = {}, []
+    current = EntityPettycashSettings.objects.filter(entity_id=entity.id).first()
     for key, label, kind, _listed, column in FIELDS:
         if key in skip:
             continue
@@ -273,8 +284,11 @@ def save_mapping(entity: Entity, values: dict, optional=(), skip=()) -> list[str
             if row is None and _is_uuid(value):
                 row = XeroContactSync.objects.filter(entity_id=entity.id, id=value, xero_contact_id__isnull=True).first()
         else:
-            row = (AccountInfo.objects.filter(entity_id=entity.id, xero_account_id=value).first()
-                   or AccountInfo.objects.filter(entity_id=entity.id, xero_code=value).first())
+            # several accounts may share one Xero account (the owner, 2026-12-09): the slot keeps its
+            # own account while it still names that Xero account, else the group's main (the oldest)
+            rows = AccountInfo.objects.filter(entity_id=entity.id).order_by("created_at", "id")
+            now = getattr(current, column, None) if current is not None else None
+            row = (rows.filter(id=now, xero_account_id=value).first() if now else None)                 or rows.filter(xero_account_id=value).first() or rows.filter(xero_code=value).first()
         if row is None:
             unresolved.append(f"{label} ({value})" if value else label)
         else:
@@ -299,13 +313,20 @@ CASH_SALE_KEYS = ("cashsale_account", "cashsale_contact")
 
 
 def _minty_options(entity_id) -> dict[str, list[dict]]:
-    """Each list's options among the company's own active accounts, named by ``public_id``."""
+    """Each list's options among the company's own active accounts, named by ``public_id``: each Xero
+    account once (the owner, 2026-12-09: several accounts may share one) - ``row`` its main, the
+    oldest, and ``rows`` every account on it."""
     from petty_cash.services.expenses import public_id  # the expense screens' naming, one place
 
-    accounts = list(AccountInfo.objects.filter(entity_id=entity_id, status="ACTIVE", record_status="active")
-                    .order_by("xero_code", "name"))
-    return {name: [{"id": public_id(a), "name": a.name, "code": a.xero_code or "", "row": a.id}
-                   for a in accounts if keep(a.type)] for name, keep in _LISTS.items()}
+    accounts = AccountInfo.objects.filter(entity_id=entity_id, status="ACTIVE", record_status="active")
+    groups: dict[str, dict] = {}
+    for a in accounts.order_by("created_at", "id"):
+        option = groups.setdefault(public_id(a), {"id": public_id(a), "name": a.name, "code": a.xero_code or "",
+                                                  "row": a.id, "rows": set(), "type": a.type,
+                                                  "sort": (a.xero_code is None, a.xero_code or "", a.name or "")})
+        option["rows"].add(a.id)
+    ordered = sorted(groups.values(), key=lambda o: o["sort"])  # as ORDER BY xero_code, name
+    return {name: [o for o in ordered if keep(o["type"])] for name, keep in _LISTS.items()}
 
 
 def _contact_options(entity_id) -> list[dict]:
@@ -327,7 +348,7 @@ def minty_read(entity_id) -> list[dict]:
         chosen = getattr(row, column, None) if row is not None else None
         offered = options[listed]
         archived = False
-        if chosen and not any(o["row"] == chosen for o in offered):
+        if chosen and not any(chosen in o.get("rows", {o["row"]}) for o in offered):
             # A saved account no longer active, or a saved contact archived (2026-11-17), stays shown,
             # marked, rather than reading as unchosen.
             from petty_cash.services.expenses import public_id
@@ -336,18 +357,19 @@ def minty_read(entity_id) -> list[dict]:
                 saved = AccountInfo.objects.filter(id=chosen, entity_id=entity_id).first()
                 if saved is not None:
                     offered = [*offered, {"id": public_id(saved), "name": saved.name,
-                                          "code": saved.xero_code or "", "row": saved.id}]
+                                          "code": saved.xero_code or "", "row": saved.id, "rows": {saved.id}}]
                     archived = _archived(saved)
             else:
                 saved = XeroContactSync.objects.filter(id=chosen, entity_id=entity_id).first()
                 if saved is not None:
-                    offered = [*offered, {"id": public_id(saved), "name": saved.name, "row": saved.id}]
+                    offered = [*offered, {"id": public_id(saved), "name": saved.name, "row": saved.id,
+                                          "rows": {saved.id}}]
                     archived = saved.record_status == "archived"
         fields.append({
             "key": key, "label": label, "kind": kind,
             "options": [{"id": o["id"], "name": o["name"], **({"code": o["code"]} if kind == "account" else {})}
                         for o in offered],
-            "selected": next((o["id"] for o in offered if o["row"] == chosen), None),
+            "selected": next((o["id"] for o in offered if chosen in o.get("rows", {o["row"]})), None),
             "archived": archived,
             **({"optional": True} if kind == "contact" else {}),
         })
@@ -367,6 +389,7 @@ def minty_save(entity: Entity, body: dict, may_edit: bool) -> tuple[dict, int]:
         return {"error": "The Petty Cash Account and the Deposit Bank Account can't be the same. "
                          "Choose a different one for each."}, 422
     options = {**_minty_options(entity.id), "contacts": _contact_options(entity.id)}
+    current = EntityPettycashSettings.objects.filter(entity_id=entity.id).first()
     resolved, not_offered = {}, []
     for key, label, _kind, listed, column in FIELDS:
         if key in CONTACT_KEYS:
@@ -380,7 +403,10 @@ def minty_save(entity: Entity, body: dict, may_edit: bool) -> tuple[dict, int]:
             continue
         if key not in MINTY_KEYS or key in hidden:
             continue
-        found = next((o["row"] for o in options[listed] if o["id"] == values[key]), None)
+        option = next((o for o in options[listed] if o["id"] == values[key]), None)
+        now = getattr(current, column, None) if current is not None else None
+        # a Xero account several accounts share: the slot keeps its own account, else takes the main
+        found = (now if now in option["rows"] else option["row"]) if option is not None else None
         if found is None and not (key in optional and not values[key]):
             not_offered.append(label)
         resolved[column] = found

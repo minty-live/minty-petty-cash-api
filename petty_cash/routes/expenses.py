@@ -79,10 +79,10 @@ from petty_cash.services.expenses import (
     checked_receipt,
     delete_expense,
     duplicates,
-    expense_accounts,
     find_account,
     find_supplier,
     lines,
+    picker_accounts,
     public_id,
     save_expenses_step,
     suppliers,
@@ -167,7 +167,7 @@ def expenses_payload(request, day) -> dict:
         "total": out(sum((cents(r.amount) for r in rows), Decimal("0.00"))),
         "suppliers": [{"id": public_id(c), "name": c.name} for c in suppliers(entity_id)],
         "accounts": [{"id": public_id(a), "code": a.xero_code or "", "name": a.name}
-                     for a in expense_accounts(entity_id)],
+                     for a in picker_accounts(entity_id)],
         "permissions": {"create_supplier": has_permission(request.auth_user, Permission.CONTACT_CREATE, entity_id)},
         # whether a receipt is read on attaching (the user, 2026-11-26) - on, and the company's AI
         # allowance (shared with Payment Request) not used up - and when this person first read
@@ -344,7 +344,7 @@ def edit_expense_line(request, line_id: str):
         if supplier is None:
             raise Refused("Choose a supplier from the list.", 422)
     if form.get("account_id"):
-        account = find_account(entity_id, form.get("account_id"))
+        account = find_account(entity_id, form.get("account_id"), keep_id=line.account_id)
         if account is None:
             raise Refused("Choose an account code from the list.", 422)
     uploads = [f for f in files.getlist("receipt") if f and (f.name or "").strip()]
