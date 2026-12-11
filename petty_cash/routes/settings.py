@@ -55,6 +55,7 @@ from petty_cash.services.settings import (
     remove_method,
     rename_method,
     reorder_methods,
+    require_methods,
     save_sales,
 )
 
@@ -209,7 +210,13 @@ def save_sales_accounts(request):
     the daily report stops asking for that part, and they come back when it is turned on again."""
     if not _may(request, "SALES_METHOD_UPDATE"):
         raise Refused(NO_RIGHT, 403)
-    set_sales_parts(request.company.id, *_ticks(_body(request)))
+    entity_id, ticks = request.company.id, _ticks(_body(request))
+    try:
+        # a ticked Electronic / Delivery account needs at least one method (the user, 2026-12-11)
+        require_methods(ticks, {kind: len(listed) for kind, listed in methods(entity_id).items()})
+    except SettingsRefused as refused:
+        raise Refused(refused.message, refused.status) from None
+    set_sales_parts(entity_id, *ticks)
     return _answer(request, "Your sales accounts are saved.")
 
 

@@ -28,6 +28,19 @@ TYPES = ("electronic", "delivery")
 
 NOT_FOUND = "That sales method isn't on this entity's list."
 PICK_OFFERED = "Pick one of the methods offered, or type a new name."
+#: A ticked Electronic / Delivery account needs at least one method (the user, 2026-12-11).
+NO_METHODS = {
+    "electronic": "Add at least one payment method, or untick Sales - Electronic Payment.",
+    "delivery": "Add at least one delivery method, or untick Sales - Delivery.",
+}
+
+
+def require_methods(parts: tuple[bool, bool, bool], counts: dict) -> None:
+    """Refuses (422) a ticked Electronic or Delivery account whose list would be empty. ``parts`` is
+    (cash, electronic, delivery); ``counts`` the number of methods each type would have."""
+    for kind, on in zip(TYPES, parts[1:]):
+        if on and not counts[kind]:
+            raise SettingsRefused(NO_METHODS[kind], 422)
 
 
 class SettingsRefused(Exception):
@@ -181,7 +194,8 @@ def save_sales(entity_id, parts: tuple[bool, bool, bool], wanted: dict, *, allow
     accounts (``set_sales_parts``) and, per type sent, the methods in their new order - ``{"id"}``
     keeps one (``"name"`` renames it), ``{"sale_info_id"}`` or ``{"name"}`` adds one, and a method
     left out is removed (``remove_method``: a used own method is switched off, not deleted). A type
-    not sent stays as it is. The route has checked the shapes and the name lengths; ``allow(right)``
+    not sent stays as it is. A ticked Electronic or Delivery account must keep at least one method
+    (``require_methods``). The route has checked the shapes and the name lengths; ``allow(right)``
     raises when the person lacks that right. One transaction: any refusal writes nothing."""
     current = methods(entity_id)
     steps = []  # (kind, removals, renames, items with each add's sale resolved)
@@ -218,6 +232,7 @@ def save_sales(entity_id, parts: tuple[bool, bool, bool], wanted: dict, *, allow
             if needed:
                 allow(right)
         steps.append((kind, removals, renames, resolved))
+    require_methods(parts, {kind: len(wanted[kind]) if kind in wanted else len(current[kind]) for kind in TYPES})
 
     for _kind, removals, _renames, _items in steps:
         for method_id in removals:

@@ -479,6 +479,48 @@ def test_a_refused_save_writes_nothing(client, shop, methods, cash, methods_body
     assert _snapshot(shop) == before
 
 
+# --- a ticked Electronic / Delivery account needs at least one method (the user, 2026-12-11) ---------
+
+NO_ELECTRONIC = "Add at least one payment method, or untick Sales - Electronic Payment."
+NO_DELIVERY = "Add at least one delivery method, or untick Sales - Delivery."
+
+
+@pytest.mark.parametrize("methods_body, accounts, message", [
+    (lambda ids: {"electronic": [], "delivery": _kept(ids, "Foodpanda")}, ALL_ON, NO_ELECTRONIC),
+    (lambda ids: {"electronic": _kept(ids, "Visa"), "delivery": []}, ALL_ON, NO_DELIVERY),
+    (lambda ids: {"electronic": [], "delivery": []}, ALL_ON, NO_ELECTRONIC),
+])
+def test_a_ticked_account_with_no_methods_is_refused(client, shop, methods, cash, methods_body, accounts, message):
+    before = _snapshot(shop)
+
+    resp = _save(client, shop, methods_body(methods), accounts=accounts)
+
+    assert resp.status_code == 422 and resp.json() == {"error": message}
+    assert _snapshot(shop) == before
+
+
+def test_a_type_left_out_with_no_methods_is_refused_while_ticked(client, shop, cash):
+    seed_methods(shop.entity, electronic=("Visa",), delivery=(), own=())
+    resp = _save(client, shop, {"electronic": [{"id": str(SaleInfo.objects.get(sale_name="Visa").id)}]})
+    assert resp.status_code == 422 and resp.json() == {"error": NO_DELIVERY}
+
+
+def test_an_account_turned_off_may_have_no_methods(client, shop, methods, cash):
+    resp = _save(client, shop, {"electronic": _kept(methods, "Visa"), "delivery": []},
+                 accounts={"cash": True, "electronic": True, "delivery": False})
+    assert resp.status_code == 200, resp.json()
+    assert names(resp.json(), "delivery") == []
+
+
+def test_ticking_an_account_with_no_methods_is_refused(client, shop, cash):
+    seed_methods(shop.entity, electronic=("Visa",), delivery=(), own=())
+    resp = _accounts(client, shop, True, True, True)
+    assert resp.status_code == 422 and resp.json() == {"error": NO_DELIVERY}
+    shop.entity.refresh_from_db()
+    assert shop.entity.sells_delivery is None
+    assert _accounts(client, shop, True, True, False).status_code == 200
+
+
 def test_a_cashier_cannot_save_the_card(client, shop, methods, cash):
     before = _snapshot(shop)
     resp = _save(client, shop, {"electronic": []}, user=member(shop, EntityRole.CASHIER))
