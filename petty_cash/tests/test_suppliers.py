@@ -220,7 +220,8 @@ def test_a_publish_puts_a_minty_supplier_in_xero_under_xeros_name(connected, mon
     own = XeroContactSync.objects.create(entity_id=connected.entity.id, name="7 Eleven", source="user")
     bill = Bill.objects.create(entity_id=connected.entity.id, reference="B-7", contact_id=own.id,
                                contact_name="7 Eleven")
-    monkeypatch.setattr(contacts, "found_or_made", lambda token, org, name: {"ContactID": "con-7", "Name": "7-Eleven"})
+    monkeypatch.setattr(contacts, "found_or_made",
+                        lambda token, org, name, **_: {"ContactID": "con-7", "Name": "7-Eleven"})
     run = SimpleNamespace(access_token="tok", org=ORG, entity=connected.entity)
 
     assert contacts.xero_id_for(run, own) == "con-7"
@@ -425,7 +426,7 @@ def _archived(shop, name, xero_id=None):
 
 def test_a_deleted_supplier_comes_back_in_minty_and_nothing_is_restored_in_xero(client, connected, http):
     """The add writes nothing to Xero: the row comes back in Minty; if Xero still has it archived,
-    the publish that uses it restores it there (owner, 2026-12-02)."""
+    a publish that uses it is refused until it is restored there (the user, 2026-12-11)."""
     gone = _archived(connected, "Corner Bakery", "con-old")
 
     resp = _post(client, connected, {"name": "corner bakery"})

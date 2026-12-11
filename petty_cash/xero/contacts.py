@@ -8,6 +8,8 @@ a duplicate in Xero; not found, it is made there as a supplier and its id stored
 on the same Minty row (``xero_contact_sync``): no second row for one contact.
 
 A contact Xero lost since it was linked (404 on its id) is found or made again the same way.
+A publish never makes a contact whose name Xero has only archived (the user, 2026-12-11): Xero keeps
+that name taken, so the entry fails with ``ARCHIVED_IN_XERO`` instead.
 Phase 3 of the Flask retirement (2026-11-05) moved these calls here from Flask's ``publish.py``.
 """
 
@@ -35,13 +37,29 @@ class XeroContactUnavailable(Exception):
         self.status, self.no_id = status, no_id
 
 
+#: The user's sentence (2026-12-11) for a contact archived in Xero: the publish refuses (a linked one,
+#: at the start) or that entry fails (one found archived by name).
+ARCHIVED_IN_XERO = ("{name} is archived in Xero, so this wasn't published. Restore it in Xero, or pick another "
+                    "contact, then publish again.")
+
+
+class XeroContactArchived(Exception):
+    """Xero has the name only as an archived contact (``found_or_made(..., refuse_archived=True)``)."""
+
+    def __init__(self, name: str, guid: str):
+        super().__init__(name, guid)
+        self.name, self.guid = name, guid
+
+
 def _headers(access_token: str, org) -> dict:
     return {"Authorization": f"Bearer {access_token}", "Xero-Tenant-Id": str(org), "Accept": "application/json",
             "Content-Type": "application/json"}
 
 
-def find_by_name(access_token: str, org, name: str) -> dict | None:
-    """Xero's active contact named ``name`` (case, spaces and punctuation ignored), or None. Xero's
+def find_by_name(access_token: str, org, name: str, *, refuse_archived: bool = False) -> dict | None:
+    """Xero's active contact named ``name`` (case, spaces and punctuation ignored), or None. With
+    ``refuse_archived``, a name Xero has only as an archived contact raises ``XeroContactArchived``
+    (the same search: no extra call). Xero's
     ``searchTerm`` is a loose case-insensitive substring search (Name, FirstName, LastName,
     ContactNumber, EmailAddress - the accounting API spec's ``getContacts``), so it is asked for the
     name's longest word (``names.search_term``: "7 Eleven" finds "7-Eleven") and only the same name
@@ -64,8 +82,14 @@ def find_by_name(access_token: str, org, name: str) -> dict | None:
     except ValueError:
         logger.error("Xero answered no JSON looking for contact %r", name)
         raise XeroContactUnavailable from None
-    return next((c for c in contacts if c.get("ContactID") and names.name_key(c.get("Name")) == key
-                 and str(c.get("ContactStatus") or "ACTIVE").upper() == "ACTIVE"), None)
+    same = [c for c in contacts if c.get("ContactID") and names.name_key(c.get("Name")) == key]
+    active = next((c for c in same if str(c.get("ContactStatus") or "ACTIVE").upper() == "ACTIVE"), None)
+    if active is None and refuse_archived:
+        archived = next((c for c in same if str(c.get("ContactStatus") or "").upper() == "ARCHIVED"), None)
+        if archived is not None:
+            logger.warning("Xero has contact %r only archived (%s); not made again", name, archived["ContactID"])
+            raise XeroContactArchived(archived.get("Name") or name, archived["ContactID"])
+    return active
 
 
 def make_supplier(access_token: str, org, name: str) -> dict:
@@ -91,50 +115,11 @@ def make_supplier(access_token: str, org, name: str) -> dict:
     return contacts[0]
 
 
-class XeroContactRefused(Exception):
-    """Xero answered a contact write with a refusal it explained (its validation message)."""
-
-    def __init__(self, message: str):
-        super().__init__(message)
-        self.message = message
-
-
-def _xero_reason(response) -> str:
-    """Xero's own sentence from a refusal: its validation messages, else its ``Message``/``Detail``."""
-    try:
-        body = response.json() or {}
-    except ValueError:
-        return ""
-    found = [ve.get("Message") for el in body.get("Elements") or [] for ve in el.get("ValidationErrors") or []
-             if ve.get("Message")]
-    return " ".join(found) or str(body.get("Message") or body.get("Detail") or "")
-
-
-def set_contact_status(access_token: str, org, guid: str, status: str) -> None:
-    """Xero's contact ``guid`` set ``ACTIVE`` or ``ARCHIVED`` (``POST /Contacts/{id}``). The owner's
-    final rule (2026-12-02): a publish restores an archived contact it uses. Raises
-    ``XeroContactRefused`` with Xero's sentence when Xero refuses with one, else
-    ``XeroContactUnavailable`` (logged)."""
-    try:
-        response = requests.post(f"{settings.XERO_API_BASE_URL}/Contacts/{guid}", headers=_headers(access_token, org),
-                                 json={"Contacts": [{"ContactID": guid, "ContactStatus": status}]}, timeout=TIMEOUT)
-    except requests.RequestException as exc:
-        logger.error("Xero unreachable setting contact %s %s: %s", guid, status, exc)
-        raise XeroContactUnavailable from None
-    if response.status_code in (200, 201):
-        logger.info("Contact %s set %s in Xero", guid, status)
-        return
-    logger.error("Xero refused setting contact %s %s: %s %s", guid, status, response.status_code,
-                 (response.text or "")[:300])
-    reason = _xero_reason(response) if response.status_code == 400 else ""
-    if reason:
-        raise XeroContactRefused(reason)
-    raise XeroContactUnavailable(response.status_code)
-
-
-def found_or_made(access_token: str, org, name: str) -> dict:
-    """Xero's contact of ``name``, else a new supplier there. Raises ``XeroContactUnavailable``."""
-    return find_by_name(access_token, org, name) or make_supplier(access_token, org, name)
+def found_or_made(access_token: str, org, name: str, *, refuse_archived: bool = False) -> dict:
+    """Xero's contact of ``name``, else a new supplier there. Raises ``XeroContactUnavailable``, and
+    with ``refuse_archived`` ``XeroContactArchived`` (``find_by_name``)."""
+    return (find_by_name(access_token, org, name, refuse_archived=refuse_archived)
+            or make_supplier(access_token, org, name))
 
 
 def take_xero_name(entity_id, contact: XeroContactSync, xero_name) -> None:
@@ -168,11 +153,12 @@ def _store(run, contact: XeroContactSync, guid: str, xero_name=None) -> str:
 def xero_id_for(run, contact: XeroContactSync) -> str | None:
     """The ContactID a publish names for ``contact`` (C1): its own when linked, else Xero's of its
     name or a new supplier there - stored on this row. None when Xero can't be asked (logged): the
-    entry fails rather than go without its contact."""
+    entry fails rather than go without its contact. Raises ``XeroContactArchived`` when Xero has the
+    name only archived (the entry fails with ``ARCHIVED_IN_XERO``)."""
     if contact.xero_contact_id:
         return contact.xero_contact_id
     try:
-        made = found_or_made(run.access_token, run.org, contact.name)
+        made = found_or_made(run.access_token, run.org, contact.name, refuse_archived=True)
     except XeroContactUnavailable:
         return None
     return _store(run, contact, made["ContactID"], made.get("Name"))
@@ -181,7 +167,8 @@ def xero_id_for(run, contact: XeroContactSync) -> str | None:
 def ensure_contact(run, contact_id: str, name: str | None) -> str | None:
     """A ContactID Xero knows: ``contact_id`` when Xero has it; when Xero lost it (404), Xero's
     contact of ``name`` or a new one - its id put on this company's Minty contacts that held the old
-    one. None when Xero can't be asked (logged): the entry then fails."""
+    one. None when Xero can't be asked (logged): the entry then fails. Raises ``XeroContactArchived``
+    when Xero has the name only archived."""
     try:
         response = requests.get(f"{settings.XERO_API_BASE_URL}/Contacts/{contact_id}",
                                 headers=_headers(run.access_token, run.org), timeout=TIMEOUT)
@@ -197,7 +184,7 @@ def ensure_contact(run, contact_id: str, name: str | None) -> str | None:
     if not name:
         return None
     try:
-        new_id = found_or_made(run.access_token, run.org, name)["ContactID"]
+        new_id = found_or_made(run.access_token, run.org, name, refuse_archived=True)["ContactID"]
     except XeroContactUnavailable:
         return None
     if XeroContactSync.objects.filter(entity_id=run.entity.id, xero_contact_id=new_id).exists():
@@ -209,7 +196,7 @@ def ensure_contact(run, contact_id: str, name: str | None) -> str | None:
     return new_id
 
 
-# ---- a contact Xero archived (C4, 2026-11-19; restored at publish, owner 2026-12-02) ----------------
+# ---- a contact Xero archived (C4, 2026-11-19; refused at publish, the user 2026-12-11) --------------
 
 #: accounts-api's relink - its own scope (``xero/views.internal_contact_relink``).
 RELINK_SCOPE = "xero-contact-relink"

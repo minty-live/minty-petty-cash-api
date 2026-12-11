@@ -50,7 +50,6 @@ from minty_db.models import (
     ReportExpense,
     ReportHistory,
     XeroAccount,
-    XeroContact,
     XeroContactSync,
 )
 from minty_shared import logctx
@@ -58,7 +57,7 @@ from minty_shared import logctx
 from core.xero_tokens import XeroTokenUnavailable, xero_token
 from petty_cash.services.publish_reasons import latest_reason_items
 from petty_cash.services.reports import currency_code
-from petty_cash.services.xero_settings import minty_on_its_own, settings_complete
+from petty_cash.services.xero_settings import minty_on_its_own, missing_slots
 from petty_cash.xero import client
 from petty_cash.xero import errors as pub_err
 from petty_cash.xero.steps import Run, publish_report, system_account_errors
@@ -71,11 +70,15 @@ DRAFT = "This report is still a draft. Submit the day before publishing it."
 RECONNECT = "I've lost access to your Xero account. Mind reconnecting it in Settings?"
 #: An archived contact the publish would restore, but another active contact has its name.
 NAME_TAKEN = "{name} is archived and another contact has its name. Merge them in Settings, then publish."
-#: Xero refused to set an archived contact ACTIVE again; Xero's own sentence follows.
-XERO_WONT_RESTORE = "Xero wouldn't restore {name}: {reason}"
 XERO_UNANSWERED = "Xero didn't answer just now. Mind trying again in a moment?"
 NO_TOKEN_SERVICE = "I couldn't reach Xero to start the publish. Try again in a moment."
-INCOMPLETE = "Xero settings incomplete. Please configure entity settings first."
+#: Petty Cash Settings not finished (the user, 2026-12-11: the three Petty Cash contacts are set there,
+#: and the app's pop-up links there). ``INCOMPLETE_CONTACTS`` when only contacts are missing.
+INCOMPLETE = "Finish Petty Cash Settings before publishing: {missing}."
+INCOMPLETE_CONTACTS = "Set the Petty Cash contacts in Petty Cash Settings before publishing: {missing}."
+#: ``missing_slots``' contact labels as Petty Cash Settings (minty-web) names them.
+CONTACT_LABELS = {"Cash Sale Contact": "Cash Sales contact", "Owners Contact": "Director / Responsible person",
+                  "Discrepancy Contact": "Discrepancy contact"}
 #: A company keeping its books in Minty with no Xero organisation (Xero optional, 2026-11-10).
 NOT_IN_XERO = "This entity keeps its books in Minty and isn't connected to Xero, so there's nowhere to publish to."
 #: Connecting Xero later (Settings Phase 2, 2026-11-11): signed in, the accounts not matched yet.
@@ -184,26 +187,30 @@ def _contacts_sent(entity: Entity, report: Report) -> list[XeroContactSync]:
 
 
 def restore_archived(entity: Entity, report: Report, access_token: str, org: str) -> list[dict]:
-    """The day's archived contacts, restored before anything is sent (the owner's final rule,
-    2026-12-02, replacing C4's question): ``[{id, name}]`` of each one restored, A to Z.
+    """The day's archived contacts, checked before anything is sent: ``[{id, name}]`` of each one
+    archived in Minty and brought back, A to Z.
 
-    - Archived in Minty (``record_status``, not merged): active again. If another active contact of
-      the company has its name, nothing is changed and the publish is refused (``NAME_TAKEN``).
+    - Archived in Minty (``record_status``, not merged): active again (the owner's rule, 2026-12-02).
+      If another active contact of the company has its name, nothing is changed and the publish is
+      refused (``NAME_TAKEN``).
     - Archived in Xero (asked live; the sync copies only active contacts): merged into another ->
-      followed through accounts-api's relink, as before; otherwise set ACTIVE in Xero, and the stored
-      copy with it. Xero's refusal -> 409 with its sentence; Xero or accounts-api not answering -> 503.
+      followed through accounts-api's relink, as before; otherwise the publish is refused, 409
+      ``contact_archived`` with the contact (the user, 2026-12-11, replacing the owner's 2026-12-02
+      restore in Xero): Minty never sets it ACTIVE there. Xero or accounts-api not answering -> 503.
 
-    Xero is asked and written first, so a refusal leaves Minty's rows as they were."""
+    Every linked contact is asked of Xero before anything changes, so a refusal leaves Xero and
+    Minty's rows as they were. A contact not linked yet is searched by name at publish (C1): one
+    Xero has only archived fails its entry there (``xero_id_for``) - asking here would add a search
+    per contact to the click."""
     from minty_shared import names
 
     from petty_cash.services.expenses import org_scope
     from petty_cash.xero.contacts import (
+        ARCHIVED_IN_XERO,
         RelinkRefused,
-        XeroContactRefused,
         XeroContactUnavailable,
         in_xero,
         relink,
-        set_contact_status,
     )
 
     contacts = _contacts_sent(entity, report)
@@ -216,6 +223,7 @@ def restore_archived(entity: Entity, report: Report, access_token: str, org: str
         if taken:
             raise PublishRefused("\n".join(NAME_TAKEN.format(name=c.name) for c in taken), 409)
     restored = {c.id: c for c in in_minty}
+    merges = []
     for contact in contacts:
         if not contact.xero_contact_id:
             continue  # not in Xero yet: found or made at publish (C1)
@@ -226,26 +234,19 @@ def restore_archived(entity: Entity, report: Report, access_token: str, org: str
         if found is None or str(found.get("ContactStatus") or "ACTIVE").upper() != "ARCHIVED":
             continue  # active, or lost (found or made again at publish)
         target = found.get("MergedToContactID")
-        if target:
-            try:
-                relink(entity.id, contact.id, target, "merged_in_xero")
-            except RelinkRefused as refused:
-                raise PublishRefused(refused.message, refused.status) from None
-            logger.info("Publish: contact %s followed Xero's merge into %s", contact.id, target)
-            restored.pop(contact.id, None)
-            continue
+        if not target:
+            logger.info("Publish: report %s refused - contact %s (%s) is archived in Xero", report.id, contact.id,
+                        contact.xero_contact_id)
+            raise PublishRefused(ARCHIVED_IN_XERO.format(name=contact.name), 409, extra={
+                "code": "contact_archived", "contact": {"id": str(contact.id), "name": contact.name}})
+        merges.append((contact, target))
+    for contact, target in merges:
         try:
-            set_contact_status(access_token, org, contact.xero_contact_id, "ACTIVE")
-        except XeroContactRefused as refused:
-            reason = refused.message.strip()
-            raise PublishRefused(XERO_WONT_RESTORE.format(
-                name=contact.name, reason=reason if reason.endswith((".", "!", "?")) else f"{reason}."), 409) from None
-        except XeroContactUnavailable:
-            raise PublishRefused(XERO_UNANSWERED, 503) from None
-        XeroContact.objects.filter(entity_id=entity.id, xero_org_id=org, xero_guid=contact.xero_contact_id).update(
-            status="ACTIVE")
-        logger.info("Publish: contact %s (%s) restored in Xero", contact.id, contact.xero_contact_id)
-        restored[contact.id] = contact
+            relink(entity.id, contact.id, target, "merged_in_xero")
+        except RelinkRefused as refused:
+            raise PublishRefused(refused.message, refused.status) from None
+        logger.info("Publish: contact %s followed Xero's merge into %s", contact.id, target)
+        restored.pop(contact.id, None)
     if in_minty:
         XeroContactSync.objects.filter(id__in=[c.id for c in in_minty if c.id in restored]).update(
             record_status="active")
@@ -342,8 +343,12 @@ def start_publish(entity_id, report: Report, person) -> dict:
         if unavailable.reconnect:
             raise PublishRefused(RECONNECT, 400, reconnect=True) from None
         raise PublishRefused(NO_TOKEN_SERVICE, 503) from None
-    if not settings_complete(entity_id):
-        raise PublishRefused(INCOMPLETE, 400)
+    missing = missing_slots(entity_id)
+    if missing:
+        named = [CONTACT_LABELS.get(label, label) for label in missing]
+        sentence = INCOMPLETE_CONTACTS if all(label in CONTACT_LABELS for label in missing) else INCOMPLETE
+        raise PublishRefused(sentence.format(missing=", ".join(named)), 400,
+                             extra={"code": "settings_incomplete", "missing": named})
     if entity.status != "connected":
         if entity.status == "disconnected":
             logger.warning("Publish: company %s is marked disconnected; trying its stored token", entity_id)

@@ -143,8 +143,3 @@ def missing_slots(entity_id) -> list[str]:
         for column, label, kind in slots
         if not ids[column] or ids[column] not in (accounts if kind == "account" else contacts)
     ]
-
-
-def settings_complete(entity_id) -> bool:
-    """All six accounts and all three contacts mapped."""
-    return not missing_slots(entity_id)

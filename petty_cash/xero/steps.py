@@ -27,7 +27,12 @@ from petty_cash.money import cents
 from petty_cash.services.xero_settings import account_for_role, contact_for_role
 from petty_cash.xero import client, publish_record
 from petty_cash.xero import errors as pub_err
-from petty_cash.xero.contacts import ensure_contact, xero_id_for
+from petty_cash.xero.contacts import (
+    ARCHIVED_IN_XERO,
+    XeroContactArchived,
+    ensure_contact,
+    xero_id_for,
+)
 from petty_cash.xero.errors import PublishFailureReason, translate_xero_error
 from petty_cash.xero.receipts import attach_receipt
 
@@ -73,6 +78,16 @@ NO_XERO_CODE = "{name} has no Xero code yet. Match it to a Xero account in Setti
 NO_ACCOUNT = "this expense has no account. Choose one, then publish again."
 
 
+def _contact_id(run: Run, contact) -> tuple[str | None, str]:
+    """``contact``'s ContactID (``xero_id_for``) and the entry's reason should it be None: the
+    archived sentence when Xero has its name only archived (the user, 2026-12-11)."""
+    try:
+        found = xero_id_for(run, contact)
+    except XeroContactArchived:
+        return None, ARCHIVED_IN_XERO.format(name=contact.name)
+    return found, CONTACT_NOT_IN_XERO.format(name=contact.name)
+
+
 def _module_error(run: Run, label: str, reason: str, meta: dict | None = None) -> None:
     meta = meta or {}
     run.pfr.add_module_error(label, reason, scope=meta.get("scope"), expense_id=meta.get("expense_id"),
@@ -107,7 +122,11 @@ def bank_transaction(run: Run, day, *, kind: str, purpose: str, contact_id, bank
         return False
     try:
         if contact_id:
-            valid = ensure_contact(run, contact_id, contact_name)
+            try:
+                valid = ensure_contact(run, contact_id, contact_name)
+            except XeroContactArchived:
+                _module_error(run, label, ARCHIVED_IN_XERO.format(name=contact_name or contact_id), meta)
+                return False
             if not valid:
                 _module_error(run, label, CONTACT_NOT_IN_XERO.format(name=contact_name or contact_id), meta)
                 return False
@@ -224,9 +243,9 @@ def withdrawal(run: Run, report: Report, existing) -> tuple[int, int]:
                 return 0, 1
             petty = (account_for_role(run.entity.id, "pettycash") or {}).get("xero_account_id")
             meta = {"scope": "entity", "deps": DEPS_WITHDRAWAL_PERSONAL, "module": "withdrawal_from"}
-            director_id = xero_id_for(run, director)
+            director_id, reason = _contact_id(run, director)
             if director_id is None:
-                _module_error(run, "Withdrawal", CONTACT_NOT_IN_XERO.format(name=director.name), meta)
+                _module_error(run, "Withdrawal", reason, meta)
                 return 0, 1
             made = bank_transaction(
                 run, day, kind="RECEIVE", purpose="withdrawal", contact_id=director_id, contact_name=director.name,
@@ -308,9 +327,9 @@ def cash_sales(run: Run, report: Report, lines, existing) -> tuple[int, int]:
             run.pfr.add_missing(pub_err.LABEL_CASHSALE_CONTACT, deps=[["contact", "cashsale_contact"]],
                                 module="invoices")
             return 0, 1
-        contact_id = xero_id_for(run, contact)
+        contact_id, reason = _contact_id(run, contact)
         if contact_id is None:
-            _module_error(run, "Cash sales", CONTACT_NOT_IN_XERO.format(name=contact.name), meta)
+            _module_error(run, "Cash sales", reason, meta)
             return 0, 1
         day = report.transaction_date
         stamp = f"MT{day.strftime('%Y%m%d')}"
@@ -382,11 +401,11 @@ def expenses(run: Run, report: Report, existing: dict, only_ids=None) -> tuple[i
                 time.sleep(BATCH_PAUSE)
             contact = line.contact
             label = f"Expense '{_item(line)}'"
-            xero_contact = xero_id_for(run, contact) if contact else None
+            xero_contact, reason = _contact_id(run, contact) if contact else (None, "")
             meta = {"scope": "expense", "expense_id": str(line.id), "failed_contact_id": xero_contact,
                     "module": "expenses"}
             if contact and xero_contact is None:
-                _module_error(run, label, CONTACT_NOT_IN_XERO.format(name=contact.name), meta)
+                _module_error(run, label, reason, meta)
                 continue
             code = str((line.account.xero_code if line.account else None) or "").strip()
             if not code or len(code) > 10:
@@ -458,9 +477,9 @@ def discrepancy(run: Run, report: Report, existing) -> tuple[int, int]:
             _module_error(run, "Discrepancy", "discrepancy contact is not set up in Xero settings",
                           {"scope": "entity", "deps": [["contact", "discrepancy_contact"]], "module": "discrepancy"})
             return 0, 1
-        contact_id = xero_id_for(run, contact)
+        contact_id, reason = _contact_id(run, contact)
         if contact_id is None:
-            _module_error(run, "Discrepancy", CONTACT_NOT_IN_XERO.format(name=contact.name), meta)
+            _module_error(run, "Discrepancy", reason, meta)
             return 0, 1
         made = bank_transaction(
             run, report.transaction_date, kind="SPEND" if word == "short" else "RECEIVE", purpose="discrepancy",

@@ -323,7 +323,32 @@ def test_incomplete_xero_settings_are_refused(client, shop, xero, threads):
     Entity.objects.filter(id=shop.entity.id).update(xero_org_id=ORG, status="connected")
     report = _report(shop)
     resp = _publish(client, shop, report.id)
-    assert (resp.status_code, resp.json()) == (400, {"error": pub.INCOMPLETE})
+    assert resp.status_code == 400
+    assert resp.json() == {
+        "error": "Finish Petty Cash Settings before publishing: Main Bank Account, Deposit Bank Account, Cash Sale "
+                 "Account, Cash Sales contact, Owners Account, Director / Responsible person, Discrepancy Account, "
+                 "Discrepancy Bank Account, Discrepancy contact.",
+        "code": "settings_incomplete",
+        "missing": ["Main Bank Account", "Deposit Bank Account", "Cash Sale Account", "Cash Sales contact",
+                    "Owners Account", "Director / Responsible person", "Discrepancy Account",
+                    "Discrepancy Bank Account", "Discrepancy contact"]}
+
+
+def test_missing_petty_cash_contacts_are_named_and_nothing_is_sent(client, mapped, xero, threads):
+    """The user, 2026-12-11: the three Petty Cash contacts are set in Petty Cash Settings; a publish
+    with any of them empty is refused naming them, with a code the app opens its pop-up on."""
+    EntityPettycashSettings.objects.filter(entity_id=mapped.entity.id).update(cash_sale_contact_id=None,
+                                                                             director_contact_id=None)
+    report = _report(mapped)
+
+    resp = _publish(client, mapped, report.id)
+
+    assert resp.status_code == 400
+    assert resp.json() == {
+        "error": "Set the Petty Cash contacts in Petty Cash Settings before publishing: Cash Sales contact, "
+                 "Director / Responsible person.",
+        "code": "settings_incomplete", "missing": ["Cash Sales contact", "Director / Responsible person"]}
+    assert threads == [] and [c for c in xero.calls if c[0] != "GET"] == []
 
 
 def test_a_draft_is_refused(client, mapped, xero, threads):
@@ -989,7 +1014,7 @@ def test_a_day_with_card_sales_and_no_cash_still_sends_its_line(mapped, xero):
     assert report.publishing_status == "completed"
 
 
-# ---- an archived contact at publish (C4 2026-11-19; restored automatically, owner 2026-12-02) -------
+# ---- an archived contact at publish (C4 2026-11-19; archived in Xero refuses, the user 2026-12-11) ---
 
 
 def test_a_contact_xero_merged_follows_it_with_no_prompt(client, mapped, xero, threads, monkeypatch):
@@ -1008,50 +1033,81 @@ def test_a_contact_xero_merged_follows_it_with_no_prompt(client, mapped, xero, t
     assert relinked == [(mapped.entity.id, line.contact_id, "con-kept", "merged_in_xero")]
 
 
-def test_a_contact_archived_in_xero_with_no_merge_is_restored_there_and_the_day_publishes(client, mapped, xero,
-                                                                                            threads):
-    """The owner's final rule (2026-12-02), replacing C4's question: Minty sets it ACTIVE in Xero."""
+ARCHIVED_SENTENCE = ("{name} is archived in Xero, so this wasn't published. Restore it in Xero, or pick another "
+                     "contact, then publish again.")
+
+
+def test_a_contact_archived_in_xero_refuses_the_publish_and_nothing_is_sent(client, mapped, xero, threads):
+    """The user, 2026-12-11, replacing the owner's 2026-12-02 restore: a contact archived in Xero (not
+    merged) fails the publish with a pop-up. Nothing is sent, and Xero isn't written."""
     report = _report(mapped, expense_total=10)
     line = _line(mapped, report, "Coffee", 10, contact="con-gone")
     xero.answers[("GET", "Contacts/con-gone")] = _Response(200, {"Contacts": [
         {"ContactID": "con-gone", "ContactStatus": "ARCHIVED"}]})
-    xero.answers[("POST", "Contacts/con-gone")] = _Response(200, {"Contacts": [
-        {"ContactID": "con-gone", "ContactStatus": "ACTIVE"}]})
-
-    resp = _publish(client, mapped, report.id)
-
-    assert resp.status_code == 202, resp.json()
-    assert resp.json()["restored_contacts"] == [{"id": str(line.contact_id), "name": "ABC Supplies"}]
-    assert xero.sent("POST", "Contacts/con-gone") == [{"Contacts": [{"ContactID": "con-gone",
-                                                                     "ContactStatus": "ACTIVE"}]}]
-    assert len(threads) == 1
-
-
-def test_xero_refusing_to_restore_a_contact_says_its_reason_and_sends_nothing(client, mapped, xero, threads):
-    report = _report(mapped, expense_total=10)
-    _line(mapped, report, "Coffee", 10, contact="con-gone")
-    xero.answers[("GET", "Contacts/con-gone")] = _Response(200, {"Contacts": [
-        {"ContactID": "con-gone", "ContactStatus": "ARCHIVED"}]})
-    xero.answers[("POST", "Contacts/con-gone")] = _Response(400, {"Elements": [{"ValidationErrors": [
-        {"Message": "This contact can't be restored."}]}]})
 
     resp = _publish(client, mapped, report.id)
 
     assert resp.status_code == 409
-    assert resp.json() == {"error": "Xero wouldn't restore ABC Supplies: This contact can't be restored."}
-    assert threads == []
+    assert resp.json() == {"error": ARCHIVED_SENTENCE.format(name="ABC Supplies"), "code": "contact_archived",
+                           "contact": {"id": str(line.contact_id), "name": "ABC Supplies"}}
+    assert threads == [] and [c for c in xero.calls if c[0] != "GET"] == []
+    assert Report.objects.get(id=report.id).publishing_status != "publishing"
 
 
-def test_xero_not_answering_the_restore_stops_the_start(client, mapped, xero, threads):
-    report = _report(mapped, expense_total=10)
-    _line(mapped, report, "Coffee", 10, contact="con-gone")
+def test_a_contact_archived_in_xero_refuses_before_any_other_contact_is_restored_or_relinked(client, mapped, xero,
+                                                                                            threads, monkeypatch):
+    """Every contact is asked of Xero first: a merged one isn't relinked and one archived in Minty
+    isn't brought back when a later one is archived in Xero."""
+    from petty_cash.xero import contacts
+
+    report = _report(mapped, expense_total=30)
+    merged = _line(mapped, report, "Coffee", 10, contact="con-old")
+    minty_only = _line(mapped, report, "Taxi", 10, contact="con-minty")
+    gone = _line(mapped, report, "Tea", 10, contact="con-gone")
+    XeroContactSync.objects.filter(id=minty_only.contact_id).update(name="Minty Only", record_status="archived")
+    XeroContactSync.objects.filter(id=gone.contact_id).update(name="Zed Gone")
+    XeroContactSync.objects.filter(id=merged.contact_id).update(name="Aardvark")
+    xero.answers[("GET", "Contacts/con-old")] = _Response(200, {"Contacts": [
+        {"ContactID": "con-old", "ContactStatus": "ARCHIVED", "MergedToContactID": "con-kept"}]})
     xero.answers[("GET", "Contacts/con-gone")] = _Response(200, {"Contacts": [
         {"ContactID": "con-gone", "ContactStatus": "ARCHIVED"}]})
-    xero.answers[("POST", "Contacts/con-gone")] = requests.ConnectionError("down")
+    relinked = []
+    monkeypatch.setattr(contacts, "relink", lambda *args, **kw: relinked.append(args) or {"merged": False})
 
     resp = _publish(client, mapped, report.id)
 
-    assert resp.status_code == 503 and threads == []
+    assert (resp.status_code, resp.json()["code"]) == (409, "contact_archived")
+    assert resp.json()["contact"] == {"id": str(gone.contact_id), "name": "Zed Gone"}
+    assert relinked == [] and threads == [] and [c for c in xero.calls if c[0] != "GET"] == []
+    assert XeroContactSync.objects.get(id=minty_only.contact_id).record_status == "archived"
+
+
+def test_an_unlinked_contact_whose_name_xero_has_only_archived_fails_that_entry_never_made(mapped, xero):
+    """Xero keeps an archived contact's name taken: making a second one would be refused with no
+    reason. The entry fails with the archived sentence; nothing is made or posted for it."""
+    report = _report(mapped, expense_total=10)
+    _own_line(mapped, report, "Coffee", 10, "Kee Wah")
+    xero.found = [{"ContactID": "con-kee", "Name": "Kee Wah", "ContactStatus": "ARCHIVED"}]
+
+    report = _run(mapped, report)
+
+    assert report.publishing_status == "failed"
+    assert xero.sent("POST", "Contacts") == [] and xero.sent("POST", "BankTransactions") == []
+    items = json.loads(ReportHistory.objects.get(report_id=report.id, action="publish_failed").new_value)
+    assert [i["text"] for i in items] == [f"Expense 'Account 429' — {ARCHIVED_SENTENCE.format(name='Kee Wah')}"]
+    assert XeroContactSync.objects.get(entity_id=mapped.entity.id, name="Kee Wah").xero_contact_id is None
+
+
+def test_an_active_contact_of_the_name_wins_over_an_archived_one(mapped, xero):
+    report = _report(mapped, expense_total=10)
+    _own_line(mapped, report, "Coffee", 10, "Kee Wah")
+    xero.found = [{"ContactID": "con-old", "Name": "Kee Wah", "ContactStatus": "ARCHIVED"},
+                  {"ContactID": "con-kee", "Name": "Kee Wah", "ContactStatus": "ACTIVE"}]
+
+    report = _run(mapped, report)
+
+    assert report.publishing_status == "completed"
+    assert xero.sent("POST", "BankTransactions")[0]["bankTransactions"][0]["contact"] == {"contactID": "con-kee"}
 
 
 def test_xero_not_answering_the_contact_check_stops_the_start(client, mapped, xero, threads):
