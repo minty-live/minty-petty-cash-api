@@ -166,9 +166,14 @@ NO_OPENING = "The cash in your petty cash box is still empty. Add the amount to 
 BAD_OPENING = "Enter the cash in your petty cash box as 0 or more."
 
 
-def _company_currency(entity_id) -> CurrencyInfo | None:
+def company_currency(entity_id) -> CurrencyInfo | None:
     currency_id = Entity.objects.filter(id=entity_id).values_list("currency_id", flat=True).first()
     return CurrencyInfo.objects.filter(id=currency_id).first() if currency_id else None
+
+
+def currency_places(currency: CurrencyInfo) -> int:
+    """The currency's decimal places (2 when the catalogue leaves it empty)."""
+    return currency.decimal_places if currency.decimal_places is not None else 2
 
 
 def _starting_cash(raw, currency: CurrencyInfo) -> Decimal:
@@ -183,21 +188,20 @@ def _starting_cash(raw, currency: CurrencyInfo) -> Decimal:
         exact = Decimal(str(raw))
     except InvalidOperation:
         raise Refused(BAD_OPENING, 422) from None
-    places = currency.decimal_places if currency.decimal_places is not None else 2
+    places = currency_places(currency)
     if exact.normalize().as_tuple().exponent < -places:
         code = (currency.currency_code or "").strip()
         raise Refused(f"That amount has more decimal places than {code} allows ({places}).", 422)
     return exact.quantize(Decimal(1).scaleb(-places))
 
 
-@router.put("/opening-balance")
-def set_starting_cash(request):
-    require_edit(request)
-    entity_id = request.company.id
-    body = json_body(request)
+def read_starting_cash(entity_id, body) -> tuple:
+    """``(start_date, opening_balance)`` from ``{start_date, opening_balance}``, checked - the rules of
+    both writers here (the first report's question and the hub's Petty Cash Settings): a currency
+    first (409), a ``YYYY-MM-DD`` not in the future, an amount as ``_starting_cash`` takes it (422)."""
     if not isinstance(body, dict):
         raise Refused("Send the starting cash as JSON.", 422)
-    currency = _company_currency(entity_id)
+    currency = company_currency(entity_id)
     if currency is None:
         raise Refused(NO_CURRENCY, 409, to="dashboard")
     day = parse_day(body.get("start_date"))
@@ -206,7 +210,14 @@ def set_starting_cash(request):
     problem = future_date_error(day, today())
     if problem:
         raise Refused(problem, 422)
-    balance = _starting_cash(body.get("opening_balance"), currency)
+    return day, _starting_cash(body.get("opening_balance"), currency)
+
+
+@router.put("/opening-balance")
+def set_starting_cash(request):
+    require_edit(request)
+    entity_id = request.company.id
+    day, balance = read_starting_cash(entity_id, json_body(request))
 
     try:
         opening_service.set_first_opening(entity_id, day, balance)

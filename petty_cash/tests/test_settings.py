@@ -6,11 +6,17 @@ are not set here: minty-web's General tab is their one place."""
 
 from __future__ import annotations
 
+from datetime import date, timedelta
+from decimal import Decimal
+
 import pytest
+from django.utils import timezone
 from minty_db.enums import EntityRole, SaleType
 from minty_db.models import (
     CountryInfo,
+    CurrencyInfo,
     Entity,
+    EntityPettycashSettings,
     EntitySaleSetting,
     Report,
     ReportSale,
@@ -18,7 +24,16 @@ from minty_db.models import (
     UserEntity,
 )
 
-from petty_cash.tests.conftest import headers, make_currency, make_entity, make_user, url
+from petty_cash.days import today
+from petty_cash.tests.conftest import (
+    headers,
+    make_currency,
+    make_entity,
+    make_report,
+    make_user,
+    set_starting_cash,
+    url,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -469,3 +484,114 @@ def test_a_cashier_cannot_save_the_card(client, shop, methods, cash):
     resp = _save(client, shop, {"electronic": []}, user=member(shop, EntityRole.CASHIER))
     assert resp.status_code == 403
     assert _snapshot(shop) == before
+
+
+# --- the start date and opening balance, until the first report (the user, 2026-12-11) -------------
+#
+# Editable in the hub's Petty Cash Settings only while the entity has NO report - a draft counts.
+# Once one exists the read sends ``opening: null`` (the card is not shown) and a save is 409.
+
+def _opening_row(shop):
+    return EntityPettycashSettings.objects.filter(entity_id=shop.entity.id).first()
+
+
+def _save_opening(client, shop, body, user=None):
+    return call(client, shop, "put", "/settings/opening", body, user=user)
+
+
+def test_the_read_carries_the_opening_while_there_is_no_report(client, shop):
+    set_starting_cash(shop.entity, opening=Decimal("350.50"), start=date(2026, 12, 1))
+
+    body = call(client, shop, "get", "/settings").json()
+
+    assert body["opening"] == {"start_date": "2026-12-01", "opening_balance": 350.5,
+                               "currency_code": "HKD", "decimal_places": 2}
+    assert body["permissions"]["edit_opening"] is True
+
+
+def test_a_skipped_opening_reads_as_not_set_never_zero(client, shop):
+    EntityPettycashSettings.objects.create(entity_id=shop.entity.id, opening_skipped_at=timezone.now())
+
+    opening = call(client, shop, "get", "/settings").json()["opening"]
+    assert (opening["start_date"], opening["opening_balance"]) == (None, None)
+
+
+@pytest.mark.parametrize("status", ["draft", "submitted"])
+def test_any_report_hides_the_opening_and_refuses_its_save(client, shop, status):
+    set_starting_cash(shop.entity, opening=100, start=date(2026, 12, 1))
+    make_report(shop.entity, date(2026, 12, 1), status=status)
+
+    assert call(client, shop, "get", "/settings").json()["opening"] is None
+    resp = _save_opening(client, shop, {"start_date": "2026-12-02", "opening_balance": 5})
+
+    assert resp.status_code == 409 and resp.json()["code"] == "REPORT_EXISTS"
+    row = _opening_row(shop)
+    assert (row.start_date, row.opening_balance) == (date(2026, 12, 1), Decimal("100.00"))
+
+
+def test_an_accountant_changes_the_opening_and_the_skip_is_cleared(client, shop):
+    EntityPettycashSettings.objects.create(entity_id=shop.entity.id, opening_skipped_at=timezone.now())
+    day = today() - timedelta(days=3)
+
+    resp = _save_opening(client, shop, {"start_date": day.isoformat(), "opening_balance": 1234.5},
+                         user=member(shop, EntityRole.ACCOUNTANT, "acc@test.com"))
+
+    assert resp.status_code == 200, resp.json()
+    opening = resp.json()["opening"]
+    assert (opening["start_date"], opening["opening_balance"]) == (day.isoformat(), 1234.5)
+    assert resp.json()["message"] == "Your start date and opening balance are saved."
+    row = _opening_row(shop)
+    assert (row.start_date, row.opening_balance, row.opening_skipped_at) == (day, Decimal("1234.50"), None)
+
+
+def test_settings_overwrite_a_saved_opening(client, shop):
+    """Unlike the first report's question (saved once, ``OPENING_SET``), Settings is the place to fix it."""
+    set_starting_cash(shop.entity, opening=100, start=date(2026, 12, 1))
+
+    resp = _save_opening(client, shop, {"start_date": "2026-11-20", "opening_balance": 0})
+
+    assert resp.status_code == 200, resp.json()
+    row = _opening_row(shop)
+    assert (row.start_date, row.opening_balance) == (date(2026, 11, 20), Decimal("0.00"))
+
+
+def test_a_cashier_may_not_change_the_opening(client, shop):
+    set_starting_cash(shop.entity, opening=100, start=date(2026, 12, 1))
+    cashier = member(shop, EntityRole.CASHIER)
+
+    assert call(client, shop, "get", "/settings", user=cashier).json()["permissions"]["edit_opening"] is False
+    resp = _save_opening(client, shop, {"start_date": "2026-12-02", "opening_balance": 5}, user=cashier)
+
+    assert resp.status_code == 403
+    assert _opening_row(shop).opening_balance == Decimal("100.00")
+
+
+@pytest.mark.parametrize("body", [
+    {"opening_balance": 5},                                                    # no date
+    {"start_date": "12/01/2026", "opening_balance": 5},                        # not a date
+    {"start_date": (today() + timedelta(days=1)).isoformat(), "opening_balance": 5},  # the future
+    {"start_date": "2026-12-01"},                                              # blank amount
+    {"start_date": "2026-12-01", "opening_balance": -1},                       # negative
+    {"start_date": "2026-12-01", "opening_balance": 1.234},                    # HKD has 2 places
+])
+def test_a_bad_opening_is_refused_and_nothing_written(client, shop, body):
+    set_starting_cash(shop.entity, opening=100, start=date(2026, 12, 1))
+
+    assert _save_opening(client, shop, body).status_code == 422
+    assert _opening_row(shop).opening_balance == Decimal("100.00")
+
+
+def test_a_whole_amount_currency_takes_no_decimals(client, shop):
+    CurrencyInfo.objects.filter(id=shop.currency.id).update(currency_code="JPY", decimal_places=0)
+    assert call(client, shop, "get", "/settings").json()["opening"]["decimal_places"] == 0
+
+    assert _save_opening(client, shop, {"start_date": "2026-12-01", "opening_balance": 1.5}).status_code == 422
+    assert _save_opening(client, shop, {"start_date": "2026-12-01", "opening_balance": 1500}).status_code == 200
+
+
+def test_no_currency_no_opening(client, shop):
+    Entity.objects.filter(id=shop.entity.id).update(currency_id=None)
+    opening = call(client, shop, "get", "/settings").json()["opening"]
+    assert (opening["currency_code"], opening["decimal_places"]) == (None, None)
+
+    assert _save_opening(client, shop, {"start_date": "2026-12-01", "opening_balance": 5}).status_code == 409

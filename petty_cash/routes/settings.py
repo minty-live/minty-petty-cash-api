@@ -11,6 +11,10 @@ sales methods here; the Xero cards forwarded to Flask. The country and currency 
 - ``GET /settings/xero``, ``PUT /settings/xero/mapping``, ``PUT /settings/xero/account-codes``: the
   Xero cards (``services/xero_cards.py``; done here since Phase 3 of the Flask retirement,
   2026-11-06 - forwarded to Flask until then). ``COA_VIEW`` to read, ``XERO_RIGHTS`` to save (403).
+- ``PUT /settings/opening`` ``{start_date, opening_balance}`` (the user, 2026-12-11): onboarding's start
+  date and opening balance, changed only while the company has NO report (a draft counts). The read's
+  ``opening`` is ``{start_date, opening_balance}`` until then and ``null`` after (the hub hides the
+  card); a save then is 409 ``REPORT_EXISTS``. ``ENTITY_UPDATE`` (an Accountant or an Admin).
 
 Every write answers the whole settings payload with a ``message``. Name lengths are the schema's -
 ``sale_info.sale_name`` and ``value_name`` are 80 characters, and a new method's ``value_name`` is
@@ -23,13 +27,21 @@ from __future__ import annotations
 import uuid
 
 from django.http import JsonResponse
-from minty_db.models import Entity, SaleInfo
+from minty_db.models import Entity, EntityPettycashSettings, SaleInfo
 from ninja import Router
 
 from core.exceptions import Refused
 from core.policy import Permission, has_permission
+from petty_cash.money import out_or_none
 from petty_cash.routes._input import json_body
+from petty_cash.routes.opening import company_currency, currency_places, read_starting_cash
 from petty_cash.services import xero_cards
+from petty_cash.services.opening import (
+    OPENING_TOO_LATE,
+    OpeningTooLate,
+    opening_locked,
+    update_opening,
+)
 from petty_cash.services.sales import sales_groups, sales_parts, set_sales_parts
 from petty_cash.services.settings import (
     NOT_FOUND,
@@ -98,6 +110,8 @@ def settings_payload(request) -> dict:
         "sales_parts": sales_parts(entity_id),
         # a disconnect keeps the organisation (Xero optional, 2026-11-10): the status says connected
         "xero_connected": bool(org.xero_org_id) and org.status != "disconnected",
+        # onboarding's start date and opening balance, until the first report (the user, 2026-12-11)
+        "opening": None if opening_locked(entity_id) else _opening(entity_id),
         "permissions": {
             "edit_xero": _may(request, *XERO_RIGHTS),
             "view_sales_methods": may_view_sales,
@@ -106,7 +120,22 @@ def settings_payload(request) -> dict:
             "remove_sales_method": _may(request, "SALES_METHOD_DELETE"),
             "reorder_sales_methods": _may(request, "SALES_METHOD_REORDER"),
             "edit_sales_accounts": _may(request, "SALES_METHOD_UPDATE"),
+            "edit_opening": _may(request, "ENTITY_UPDATE"),
         },
+    }
+
+
+def _opening(entity_id) -> dict:
+    """Not set (onboarding's "Skip for now") is null, never 0. The currency the amount is typed in
+    (its code and places; null before one is chosen - the save is then 409)."""
+    row = EntityPettycashSettings.objects.filter(entity_id=entity_id).first()
+    day = row.start_date if row else None
+    currency = company_currency(entity_id)
+    return {
+        "start_date": day.isoformat() if day else None,
+        "opening_balance": out_or_none(row.opening_balance if row else None),
+        "currency_code": (currency.currency_code or "").strip() if currency else None,
+        "decimal_places": currency_places(currency) if currency else None,
     }
 
 
@@ -153,6 +182,21 @@ def save_xero_account_codes(request):
 def _xero(request, action: str, body):
     answer, status = xero_cards.answer(request.company.id, action, body, may_edit=_may(request, *XERO_RIGHTS))
     return JsonResponse(answer, status=status)
+
+
+@router.put("/settings/opening")
+def save_opening(request):
+    """``{start_date, opening_balance}``: the first report's question's rules, but overwriting -
+    Settings is where a wrong onboarding answer is fixed, so no ``OPENING_SET``."""
+    if not _may(request, "ENTITY_UPDATE"):
+        raise Refused(NO_RIGHT, 403)
+    entity_id = request.company.id
+    day, balance = read_starting_cash(entity_id, json_body(request))
+    try:
+        update_opening(entity_id, day, balance)
+    except OpeningTooLate:
+        raise Refused(OPENING_TOO_LATE, 409, code="REPORT_EXISTS") from None
+    return _answer(request, "Your start date and opening balance are saved.")
 
 
 NO_SALES_ACCOUNT = "No sales account is ticked yet. Tick at least one to continue."

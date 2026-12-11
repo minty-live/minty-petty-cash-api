@@ -980,6 +980,27 @@
         ]
       }
     },
+    "/api/petty-cash/v1/companies/{entity_id}/settings/opening": {
+      "put": {
+        "description": "``{start_date, opening_balance}``: the first report's question's rules, but overwriting -\nSettings is where a wrong onboarding answer is fixed, so no ``OPENING_SET``.",
+        "operationId": "petty_cash_routes_settings_save_opening",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "PettyCashBearerAuth": []
+          }
+        ],
+        "summary": "Save Opening",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
     "/api/petty-cash/v1/companies/{entity_id}/settings/sales": {
       "put": {
         "description": "The hub's \"Sales accounts and methods\" card, held until Save changes (2026-11-20):\n``{accounts: {cash, electronic, delivery}, methods: {electronic: [..], delivery: [..]}}``, each\nlist in its new order of ``{id, name?}`` (kept; a different name renames), ``{sale_info_id}`` or\n``{name}`` (added); a method left out of its list is removed, a type left out stays as it is.\nThe per-change rules and sentences hold, in one transaction: any refusal writes nothing.",

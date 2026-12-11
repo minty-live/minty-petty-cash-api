@@ -15,7 +15,9 @@ The starting cash (the user, 2026-11-26): onboarding may skip the opening balanc
 NOT SET (``start_date`` and ``opening_balance`` NULL - never 0). A company with no report and nothing
 set may not start a report (``OPENING_NOT_SET``); ``set_first_opening`` saves the date and the amount
 first. Two people at once: the decision is made on the LOCKED settings row, so the second is told
-what the first saved (``OpeningAlreadySet``) and overwrites nothing.
+what the first saved (``OpeningAlreadySet``) and overwrites nothing. The hub's Petty Cash Settings
+(the user, 2026-12-11) overwrites both with ``update_opening`` - only while the company has no report,
+a draft included (``opening_locked``), the one rule every writer keeps.
 """
 
 from __future__ import annotations
@@ -88,7 +90,7 @@ def opening_not_set(entity_id) -> bool:
     company that already reports (older ones have no start date) is never asked."""
     if first_report_defaults(entity_id)[1] is not None:
         return False
-    return not Report.objects.filter(entity_id=entity_id).exists()
+    return not opening_locked(entity_id)
 
 
 @transaction.atomic
@@ -99,7 +101,28 @@ def set_first_opening(entity_id, start_date, opening_balance: Decimal) -> None:
     row = EntityPettycashSettings.objects.select_for_update().get(entity_id=entity_id)
     if row.start_date is not None:
         raise OpeningAlreadySet(row.start_date, cents(row.opening_balance))
-    if Report.objects.filter(entity_id=entity_id).exists():
+    if opening_locked(entity_id):
+        raise OpeningTooLate()
+    row.opening_balance = opening_balance
+    row.start_date = start_date
+    row.opening_skipped_at = None
+    row.save(update_fields=["opening_balance", "start_date", "opening_skipped_at"])
+
+
+def opening_locked(entity_id) -> bool:
+    """The company has a report - ANY status, a draft too (the user, 2026-12-11): from then on the
+    start date and opening balance belong to the first report and nothing changes them."""
+    return Report.objects.filter(entity_id=entity_id).exists()
+
+
+@transaction.atomic
+def update_opening(entity_id, start_date, opening_balance: Decimal) -> None:
+    """The hub's Petty Cash Settings save (the user, 2026-12-11): overwrites the start date and
+    opening balance while the company has no report. Decided on the LOCKED settings row, as
+    ``set_first_opening``; a report started meanwhile is ``OpeningTooLate``."""
+    EntityPettycashSettings.objects.get_or_create(entity_id=entity_id)
+    row = EntityPettycashSettings.objects.select_for_update().get(entity_id=entity_id)
+    if opening_locked(entity_id):
         raise OpeningTooLate()
     row.opening_balance = opening_balance
     row.start_date = start_date
