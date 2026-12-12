@@ -6,12 +6,20 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from minty_db.models import Entity
+from minty_db.models import CountryInfo, Entity
 from minty_shared.time import today_in
 
 from petty_cash.days import entity_zone, local, today
+from petty_cash.tests.conftest import make_currency
 
 pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture
+def singapore():
+    # entities.country_code is a foreign key (Postgres holds it; SQLite does not)
+    CountryInfo.objects.create(country_code="SG", alpha3_code="SGP", country_name_en="Singapore",
+                               currency_id=make_currency("SGD").id, is_active=True, display_order=2)
 
 
 def test_the_entitys_own_zone_decides_today(shop):
@@ -22,14 +30,14 @@ def test_the_entitys_own_zone_decides_today(shop):
     assert today(shop.entity.id) == today_in("Pacific/Pago_Pago")
 
 
-def test_without_a_zone_the_country_decides_then_hong_kong(shop):
+def test_without_a_zone_the_country_decides_then_hong_kong(shop, singapore):
     Entity.objects.filter(id=shop.entity.id).update(timezone=None, country_code="SG")
     assert str(entity_zone(shop.entity.id)) == "Asia/Singapore"
     Entity.objects.filter(id=shop.entity.id).update(timezone=None, country_code=None)
     assert str(entity_zone(shop.entity.id)) == "Asia/Hong_Kong"
 
 
-def test_an_unknown_stored_zone_falls_back_to_the_country(shop, caplog):
+def test_an_unknown_stored_zone_falls_back_to_the_country(shop, singapore, caplog):
     Entity.objects.filter(id=shop.entity.id).update(timezone="Mars/Olympus", country_code="SG")
     assert str(entity_zone(shop.entity.id)) == "Asia/Singapore"
     assert "unknown timezone" in caplog.text
