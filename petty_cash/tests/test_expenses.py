@@ -27,8 +27,8 @@ from minty_db.models import (
     UserEntity,
     XeroContactSync,
 )
+from minty_shared.time import today_in as today  # an entity with no zone: Hong Kong
 
-from petty_cash.days import today
 from petty_cash.files import storage
 from petty_cash.tests.conftest import (
     MODEL_PRICES,

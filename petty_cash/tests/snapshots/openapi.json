@@ -982,7 +982,7 @@
     },
     "/api/petty-cash/v1/companies/{entity_id}/settings/opening": {
       "put": {
-        "description": "``{start_date, opening_balance}``: the first report's question's rules, but overwriting -\nSettings is where a wrong onboarding answer is fixed, so no ``OPENING_SET``.",
+        "description": "``{start_date, opening_balance, remove_drafts?}``: the first report's question's rules, but\noverwriting - Settings is where a wrong onboarding answer is fixed, so no ``OPENING_SET``. A\nsubmitted report: 409 ``REPORT_EXISTS``. Drafts only: 409 ``DRAFT_EXISTS`` until\n``remove_drafts`` is true (a JSON true, nothing else), then they go with the save.",
         "operationId": "petty_cash_routes_settings_save_opening",
         "parameters": [],
         "responses": {

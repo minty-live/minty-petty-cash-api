@@ -12,7 +12,7 @@ from minty_db.models import (
     User,
 )
 
-from petty_cash.days import hk
+from petty_cash.days import entity_zone, local
 from petty_cash.money import cents
 from petty_cash.services import chart_view
 from petty_cash.services.reports import till_total
@@ -50,11 +50,12 @@ def _expense_lines(report_id) -> list[dict]:
 
 
 def report_facts(report: Report) -> dict:
+    zone = entity_zone(report.entity_id)
     return {
         "expenses": _expense_lines(report.id),
         "submitted_by": _submitter(report),
-        "submitted_at": hk(report.submitted_at),
-        "published_at": hk(report.published_at),
+        "submitted_at": local(report.submitted_at, zone),
+        "published_at": local(report.published_at, zone),
         "publishing_status": str(report.publishing_status) if report.publishing_status else None,
     }
 

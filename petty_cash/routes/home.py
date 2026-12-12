@@ -30,7 +30,7 @@ def home_payload(entity_id: str, person) -> dict:
     state = dashboard_state(entity_id)
     latest, draft = state["latest"], state["draft"]
     return {
-        "server_today": state["server_today_hk"],
+        "server_today": state["server_today"],
         # Quick Actions' "N users": the company's approved members (Flask's page always said 1).
         "user_count": member_count(entity_id),
         "currency_code": state["currency_code"],

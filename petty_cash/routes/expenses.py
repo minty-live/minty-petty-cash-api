@@ -195,7 +195,7 @@ def _exchange(entity_id, form, amount):
     """The six details of a converted amount the save sent (``fx.saved_exchange``), or None."""
     try:
         return fx.saved_exchange(form, amount=amount, company_currency=currency_code(entity_id) or "", places=2,
-                                 today=today())
+                                 today=today(entity_id))
     except fx.ExchangeRefusedError:
         raise Refused(fx.EXCHANGE_REFUSED, 422) from None
 

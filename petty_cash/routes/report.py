@@ -43,7 +43,7 @@ from core.policy import (
     can_view_report,
     has_permission,
 )
-from petty_cash.days import hk
+from petty_cash.days import entity_zone, local
 from petty_cash.money import cents, out, out_or_none
 from petty_cash.routes._input import form_and_files, json_body
 from petty_cash.routes.close import _iso, _sales_history, report_totals
@@ -321,6 +321,6 @@ def publishing_status(request, report_id: str):
         "was_published": was_published(report),
         # changed since it went to Xero: the app says so and warns before a publish (2026-12-01)
         "updated_after_publish": updated_after_publish(report),
-        "published_at": _iso(hk(report.published_at)),
+        "published_at": _iso(local(report.published_at, entity_zone(report.entity_id))),
         "reasons": [{"text": r["text"], "resolved": bool(r["resolved"])} for r in reasons],
     }

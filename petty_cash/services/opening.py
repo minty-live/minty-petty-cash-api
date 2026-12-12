@@ -4,7 +4,15 @@ Flask's rules, quirks included: the opening chains off the previous report WHATE
 (its closing balance, else its counted cash); a FIRST report (nothing submitted before) opens at,
 and is saved at, the onboarding balance and may not be dated before onboarding's start date; a
 save on a draft does not recompute its closing balance; Save & Next moves an advanced draft back
-to Sales. A new day goes one at a time after the last submitted report. "Today" is Hong Kong's.
+to Sales. A new day goes one at a time after the last submitted report. "Today" is the entity's
+(``days.today``; Hong Kong's for everyone until 2026-12-12).
+
+The first report = the start date (the user, 2026-12-12): while nothing is submitted, a new report is
+accepted ONLY for ``start_date`` (422 ``FIRST_DAY_ONLY`` for any other day - an old page or a direct
+call included) and opens at ``opening_balance``; a start date after the entity's today opens that
+day (409 ``opens_on``). With no start date (onboarding skipped it, or an entity reporting before
+onboarding asked) today's rules stay: no report until the starting cash is set when there is none at
+all (``OPENING_NOT_SET``), else any day up to today.
 
 Two people starting the same day (owner's decisions doc R1, 2026-11-19): the first creates the report;
 the second is refused with ``REPORT_STARTED`` and nothing of theirs is written - whether the report
@@ -16,8 +24,11 @@ NOT SET (``start_date`` and ``opening_balance`` NULL - never 0). A company with 
 set may not start a report (``OPENING_NOT_SET``); ``set_first_opening`` saves the date and the amount
 first. Two people at once: the decision is made on the LOCKED settings row, so the second is told
 what the first saved (``OpeningAlreadySet``) and overwrites nothing. The hub's Petty Cash Settings
-(the user, 2026-12-11) overwrites both with ``update_opening`` - only while the company has no report,
-a draft included (``opening_locked``), the one rule every writer keeps.
+(the user, 2026-12-11) overwrites both with ``update_opening`` until a report is SUBMITTED - its
+opening has then been carried forward (``opening_carried``, 409). A draft alone (the user, 2026-12-12)
+is removed, but only when the save says so (``remove_drafts``; else ``DraftsInTheWay``). Every change
+writes ``pettycash_settings_history`` (who, when, old -> new; ``record_change``). The first report's
+question (``set_first_opening``) still needs no report at all (``opening_locked``).
 """
 
 from __future__ import annotations
@@ -27,7 +38,7 @@ from decimal import Decimal
 
 from django.db import IntegrityError, transaction
 from minty_db.enums import ReportStatus
-from minty_db.models import EntityPettycashSettings, Report
+from minty_db.models import EntityPettycashSettings, PettycashSettingsHistory, Report
 
 from petty_cash.days import today
 from petty_cash.money import cents
@@ -52,15 +63,38 @@ REPORT_STARTED = "A report for this date has already been started"
 OPENING_NOT_SET = "Set your starting cash before your first report."
 OPENING_SET = "The starting cash was just set by someone else."
 OPENING_TOO_LATE = "Your first report has already started, so the starting cash can't be set here."
+#: a new report before anything is submitted, on another day than the start date (422)
+FIRST_DAY_ONLY = (
+    "Your first report must be for your start date, {day}. "
+    "To start from another day, change the start date in Settings."
+)
+#: the start date is after the entity's today (409, to the dashboard)
+OPENS_ON = "Your first report opens on {day}, your start date."
+#: Settings, once a report is submitted (409 REPORT_EXISTS)
+OPENING_CARRIED = (
+    "A report has already been submitted, so your opening balance has been carried forward. "
+    "The start date and opening balance can't be changed any more."
+)
+#: Settings with a draft that a save would remove, sent without ``remove_drafts`` (409 DRAFT_EXISTS)
+DRAFT_IN_THE_WAY = (
+    "Your draft report for {day} was started from the current start date and opening balance. "
+    "Saving removes it."
+)
+
+
+def long_day(day) -> str:
+    """"3 Dec 2026" - the app's day format."""
+    return f"{day.day} {day:%b %Y}"
 
 
 class OpeningRefused(Exception):
     """A save the date rules refuse, with the sentence and where the app goes (``to``)."""
 
-    def __init__(self, message: str, *, to: str = "dashboard"):
+    def __init__(self, message: str, *, to: str = "dashboard", status: int = 409):
         super().__init__(message)
         self.message = message
         self.to = to
+        self.status = status
 
 
 class ReportStarted(Exception):
@@ -85,6 +119,18 @@ class OpeningTooLate(Exception):
     """The company already has a report: the starting cash is the first report's, too late here."""
 
 
+class OpeningCarried(Exception):
+    """A report is submitted: its opening has been carried forward, nothing changes it."""
+
+
+class DraftsInTheWay(Exception):
+    """Only drafts exist and the save did not say to remove them: their days."""
+
+    def __init__(self, days: list):
+        super().__init__(DRAFT_IN_THE_WAY)
+        self.days = days
+
+
 def opening_not_set(entity_id) -> bool:
     """No start date and no report at all: the first report must ask for the starting cash. A
     company that already reports (older ones have no start date) is never asked."""
@@ -93,8 +139,26 @@ def opening_not_set(entity_id) -> bool:
     return not opening_locked(entity_id)
 
 
+def record_change(entity_id, user, row: EntityPettycashSettings, start_date, opening_balance: Decimal) -> int:
+    """One ``pettycash_settings_history`` row per field that changes (who, when, old -> new; the
+    user, 2026-12-12) - the day as YYYY-MM-DD, the amount with two places, None = not set. How
+    many changed."""
+    old_day, old_amount = row.start_date, (cents(row.opening_balance) if row.opening_balance is not None else None)
+    changes = []
+    if old_day != start_date:
+        changes.append(("start_date", old_day.isoformat() if old_day else None, start_date.isoformat()))
+    if old_amount != opening_balance:
+        changes.append(("opening_balance", str(old_amount) if old_amount is not None else None, str(opening_balance)))
+    PettycashSettingsHistory.objects.bulk_create([
+        PettycashSettingsHistory(entity_id=entity_id, user_id=user.id if user else None, field=field,
+                                 old_value=old, new_value=new)
+        for field, old, new in changes
+    ])
+    return len(changes)
+
+
 @transaction.atomic
-def set_first_opening(entity_id, start_date, opening_balance: Decimal) -> None:
+def set_first_opening(entity_id, start_date, opening_balance: Decimal, user=None) -> None:
     """Save the starting cash, once. The row is created if missing (``entity_id`` is its key, so two
     creates cannot both land), then locked: the check is made on what the lock sees."""
     EntityPettycashSettings.objects.get_or_create(entity_id=entity_id)
@@ -103,6 +167,7 @@ def set_first_opening(entity_id, start_date, opening_balance: Decimal) -> None:
         raise OpeningAlreadySet(row.start_date, cents(row.opening_balance))
     if opening_locked(entity_id):
         raise OpeningTooLate()
+    record_change(entity_id, user, row, start_date, opening_balance)
     row.opening_balance = opening_balance
     row.start_date = start_date
     row.opening_skipped_at = None
@@ -110,34 +175,79 @@ def set_first_opening(entity_id, start_date, opening_balance: Decimal) -> None:
 
 
 def opening_locked(entity_id) -> bool:
-    """The company has a report - ANY status, a draft too (the user, 2026-12-11): from then on the
-    start date and opening balance belong to the first report and nothing changes them."""
+    """The company has a report - ANY status, a draft too: the first report's question
+    (``set_first_opening``) is too late then."""
     return Report.objects.filter(entity_id=entity_id).exists()
 
 
+def opening_carried(entity_id) -> bool:
+    """A report beyond a draft exists - submitted, published, anything not a draft (the user,
+    2026-12-12): the opening balance has been carried forward, so Settings may not change it."""
+    return Report.objects.filter(entity_id=entity_id).exclude(status=ReportStatus.DRAFT).exists()
+
+
+def draft_days(entity_id) -> list:
+    """The days of the entity's drafts, oldest first."""
+    return list(Report.objects.filter(entity_id=entity_id, status=ReportStatus.DRAFT)
+                .order_by("transaction_date").values_list("transaction_date", flat=True))
+
+
 @transaction.atomic
-def update_opening(entity_id, start_date, opening_balance: Decimal) -> None:
+def update_opening(entity_id, start_date, opening_balance: Decimal, user=None, *, remove_drafts=False) -> list:
     """The hub's Petty Cash Settings save (the user, 2026-12-11): overwrites the start date and
-    opening balance while the company has no report. Decided on the LOCKED settings row, as
-    ``set_first_opening``; a report started meanwhile is ``OpeningTooLate``."""
+    opening balance until a report is submitted (``OpeningCarried``). Decided on the LOCKED settings
+    row, as ``set_first_opening``. A change while only drafts exist (the user, 2026-12-12) removes
+    them - they opened from the old values - when ``remove_drafts`` says the person confirmed it,
+    else ``DraftsInTheWay``. Nothing changed writes nothing and removes nothing. The removed
+    drafts' days."""
     EntityPettycashSettings.objects.get_or_create(entity_id=entity_id)
     row = EntityPettycashSettings.objects.select_for_update().get(entity_id=entity_id)
-    if opening_locked(entity_id):
-        raise OpeningTooLate()
+    if opening_carried(entity_id):
+        raise OpeningCarried()
+    old_amount = cents(row.opening_balance) if row.opening_balance is not None else None
+    if row.start_date == start_date and old_amount == opening_balance:
+        return []
+    drafts = list(Report.objects.filter(entity_id=entity_id, status=ReportStatus.DRAFT).order_by("-transaction_date"))
+    if drafts and not remove_drafts:
+        raise DraftsInTheWay(sorted(d.transaction_date for d in drafts))
+    if drafts:
+        from petty_cash.services.report_actions import (
+            remove_draft,  # it imports reports, as this does
+        )
+
+        for draft in drafts:
+            remove_draft(draft)
+    record_change(entity_id, user, row, start_date, opening_balance)
     row.opening_balance = opening_balance
     row.start_date = start_date
     row.opening_skipped_at = None
     row.save(update_fields=["opening_balance", "start_date", "opening_skipped_at"])
+    return sorted(d.transaction_date for d in drafts)
+
+
+def first_day_problem(entity_id, day) -> str | None:
+    """The first report (nothing submitted yet) is for the start date and no other day (the user,
+    2026-12-12) - 422 for the caller. None when the entity has a submitted report, no start date,
+    or ``day`` is it."""
+    if last_submitted(entity_id) is not None:
+        return None
+    start = first_report_defaults(entity_id)[1]
+    if start is None or day == start:
+        return None
+    return FIRST_DAY_ONLY.format(day=long_day(start))
 
 
 def first_report_date_error(day, today_, entity_id) -> str | None:
-    problem = future_date_error(day, today_)
-    if problem:
-        return problem
-    floor = first_report_defaults(entity_id)[1]
-    if floor and day < floor:
-        return f"Transaction date must be on or after your onboarding date ({floor})."
-    return None
+    """Before any submitted report: on the start date, which must have come (``OPENS_ON``); with no
+    start date, any day up to today (today's rule for entities onboarding never asked)."""
+    start = first_report_defaults(entity_id)[1]
+    if start is not None:
+        if day != start:
+            return FIRST_DAY_ONLY.format(day=long_day(start))
+        if start > today_:
+            return OPENS_ON.format(day=long_day(start))
+        return None
+    return future_date_error(day, today_)
 
 
 def _sequence_error(entity_id, day, today_) -> str | None:
@@ -157,8 +267,11 @@ def _sequence_error(entity_id, day, today_) -> str | None:
 
 
 def new_report_date_problem(entity_id, day) -> str | None:
-    """The date rules a new day's report must pass. The sentence to show, or None."""
-    today_ = today()
+    """The date rules a new day's report must pass (after ``first_day_problem``'s 422). The
+    sentence to show, or None."""
+    today_ = today(entity_id)
+    if last_submitted(entity_id) is None:
+        return first_report_date_error(day, today_, entity_id)
     return future_date_error(day, today_) or _sequence_error(entity_id, day, today_)
 
 
@@ -187,7 +300,7 @@ def opening_state(entity_id, selected_date) -> dict:
     if draft is None and not selected_date:
         draft = (
             live_drafts(entity_id)
-            .filter(transaction_date__gte=today() - timedelta(days=7))
+            .filter(transaction_date__gte=today(entity_id) - timedelta(days=7))
             .order_by("-transaction_date")
             .first()
         )
@@ -280,7 +393,10 @@ def save_opening(entity_id, user, day, opening_balance: Decimal, cash_addition: 
     else:
         if submitted_report_for(entity_id, day):
             raise OpeningRefused(f"A report for {day} already exists. Please delete it first.")
-        problem = _sequence_error(entity_id, day, today())
+        wrong_day = first_day_problem(entity_id, day)
+        if wrong_day:
+            raise OpeningRefused(wrong_day, status=422)
+        problem = _sequence_error(entity_id, day, today(entity_id))
         if problem:
             raise OpeningRefused(problem)
         # Every Python-side default Flask's Report(...) applied, spelled out (rule 0).

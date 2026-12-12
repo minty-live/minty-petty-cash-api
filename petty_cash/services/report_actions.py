@@ -130,6 +130,16 @@ def delete_report(report: Report, user) -> None:
         raise
 
 
+def remove_draft(report: Report) -> None:
+    """A draft Petty Cash Settings removes with a start date or opening balance change (the user,
+    2026-12-12): the save's own right (``ENTITY_UPDATE``) decided it, so no person check here.
+    Never a report beyond a draft. The caller removes newer drafts first."""
+    if report.status != ReportStatus.DRAFT:
+        raise ValueError(f"report {report.id} is not a draft")
+    _delete(report, claimed=False)
+    logger.info("draft %s for %s removed by a start date or opening balance change", report.id, report.transaction_date)
+
+
 def _delete(report: Report, *, claimed: bool) -> None:
     with transaction.atomic():
         locked = Report.objects.select_for_update().get(id=report.id)

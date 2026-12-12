@@ -6,7 +6,8 @@
   onboarding balance) - never taken from the client. ``edit_version`` is the read's (null when the
   day had no report then).
 
-A date rule's refusal is 409 ``{error, to: "dashboard"}``; a negative balance 409
+A date rule's refusal is 409 ``{error, to: "dashboard"}``, but a FIRST report on another day than the
+start date is 422 ``{error, code: "FIRST_DAY_ONLY", start_date, to: "dashboard"}`` (the user, 2026-12-12); a negative balance 409
 ``{error, to: "opening"}``; bad input 422. Two people (owner's decisions doc R1/R2, 2026-11-19):
 the day's report started by someone else first is 409 ``{error: "A report for this date has already
 been started", report_id, to}``; a save opened from an older version is 409 ``{error: "This step was
@@ -16,7 +17,8 @@ already saved by {name} at {time}", saved, next: "sales"}``. ``REPORT_EDIT_OWN``
   starting cash, asked before its FIRST report when onboarding skipped it. Saved once: a second
   person is 409 ``{code: "OPENING_SET", start_date, opening_balance}`` (what the first saved); a
   company that already has a report is 409 ``REPORT_EXISTS``. Until it is set, starting a first
-  report is 409 ``{code: "OPENING_NOT_SET", to: "dashboard"}``.
+  report is 409 ``{code: "OPENING_NOT_SET", to: "dashboard"}``. The day may be after today (the user,
+  2026-12-12): the first report then opens on it.
 """
 
 from __future__ import annotations
@@ -51,6 +53,7 @@ from petty_cash.services.opening import (
     OpeningRefused,
     OpeningTooLate,
     ReportStarted,
+    first_day_problem,
     first_report_opening,
     new_report_date_problem,
     opening_state,
@@ -61,7 +64,7 @@ from petty_cash.services.reports import (
     StepAlreadySaved,
     currency_code,
     draft_payload,
-    future_date_error,
+    first_report_defaults,
     progress_payload,
     submitted_report_for,
 )
@@ -76,7 +79,7 @@ NO_CURRENCY = "No currency is selected for this entity. Choose one in Settings, 
 def opening_payload(entity_id, selected) -> dict:
     state = opening_state(entity_id, selected)
     draft = state["draft"]
-    day = selected or state["next_transaction_date"] or today()
+    day = selected or state["next_transaction_date"] or today(entity_id)
     cash_addition = state["cash_addition"] or None
     return {
         "transaction_date": day.isoformat(),
@@ -129,6 +132,12 @@ def save_opening_step(request):
         raise Refused(NO_CURRENCY, 409, to="dashboard")
     if opening_service.opening_not_set(entity_id):
         raise Refused(OPENING_NOT_SET, 409, code="OPENING_NOT_SET", to="dashboard")
+    # before anything is submitted, the start date and no other day (the user, 2026-12-12) - a draft
+    # on another day too: changing the start date in Settings removes it
+    wrong_day = first_day_problem(entity_id, day)
+    if wrong_day:
+        raise Refused(wrong_day, 422, code="FIRST_DAY_ONLY", start_date=first_report_defaults(entity_id)[1].isoformat(),
+                      to="dashboard")
     problem = new_report_date_problem(entity_id, day)
     if problem:
         raise Refused(problem, 409, to="dashboard")
@@ -148,7 +157,7 @@ def save_opening_step(request):
             save["opened"],
         )
     except OpeningRefused as refused:
-        raise Refused(refused.message, 409, to=refused.to) from None
+        raise Refused(refused.message, refused.status, to=refused.to) from None
     except ReportStarted as started:
         theirs = started.report
         to = (theirs.current_section or "opening") if theirs.status == ReportStatus.DRAFT else "dashboard"
@@ -198,7 +207,8 @@ def _starting_cash(raw, currency: CurrencyInfo) -> Decimal:
 def read_starting_cash(entity_id, body) -> tuple:
     """``(start_date, opening_balance)`` from ``{start_date, opening_balance}``, checked - the rules of
     both writers here (the first report's question and the hub's Petty Cash Settings): a currency
-    first (409), a ``YYYY-MM-DD`` not in the future, an amount as ``_starting_cash`` takes it (422)."""
+    first (409), a ``YYYY-MM-DD`` - after today too (the user, 2026-12-12: the first report then
+    opens that day) - and an amount as ``_starting_cash`` takes it (422)."""
     if not isinstance(body, dict):
         raise Refused("Send the starting cash as JSON.", 422)
     currency = company_currency(entity_id)
@@ -207,9 +217,6 @@ def read_starting_cash(entity_id, body) -> tuple:
     day = parse_day(body.get("start_date"))
     if day is None:
         raise Refused(NO_START_DATE, 422)
-    problem = future_date_error(day, today())
-    if problem:
-        raise Refused(problem, 422)
     return day, _starting_cash(body.get("opening_balance"), currency)
 
 
@@ -220,7 +227,7 @@ def set_starting_cash(request):
     day, balance = read_starting_cash(entity_id, json_body(request))
 
     try:
-        opening_service.set_first_opening(entity_id, day, balance)
+        opening_service.set_first_opening(entity_id, day, balance, request.auth_user)
     except OpeningAlreadySet as already:
         raise Refused(
             OPENING_SET, 409, code="OPENING_SET", start_date=already.start_date.isoformat(),

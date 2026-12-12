@@ -19,8 +19,8 @@ from minty_db.models import (
     ReportHistory,
     UserEntity,
 )
+from minty_shared.time import today_in as today  # an entity with no zone: Hong Kong
 
-from petty_cash.days import today
 from petty_cash.services.denominations import denominations_for
 from petty_cash.tests.conftest import FACES, headers, make_report, make_user, url
 

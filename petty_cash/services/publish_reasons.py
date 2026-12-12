@@ -42,7 +42,7 @@ from minty_db.models import (
 )
 
 from core.xero_tokens import XeroTokenUnavailable, xero_token
-from petty_cash.days import hk
+from petty_cash.days import entity_zone, local
 from petty_cash.people import display_name
 from petty_cash.services.xero_settings import account_for_role, contact_for_role
 from petty_cash.xero.errors import PublishFailureReason
@@ -267,12 +267,13 @@ def _attempts(report_id):
 
 
 def publish_history(entity_id, report: Report) -> list[dict]:
-    """``[{at, user_name, action, details}]``, newest first: ``at`` in Hong Kong time (ISO),
+    """``[{at, user_name, action, details}]``, newest first: ``at`` on the entity's clock (ISO),
     ``user_name`` "First Last" (None when the row names nobody), ``action`` "published" or
     "publish_failed", ``details`` a failure's ``[{text, resolved}]``. ``resolved`` is the re-check
     (``annotate``) on the newest failed attempt while the report is still failed, else None - not
     re-checked, so Xero is asked about one attempt at most."""
     recheck = report.publishing_status == "failed"
+    zone = entity_zone(entity_id)
     history = []
     for row in _attempts(report.id):
         details = []
@@ -285,7 +286,7 @@ def publish_history(entity_id, report: Report) -> list[dict]:
             else:
                 details = [{"text": item["text"], "resolved": None} for item in items]
         history.append({
-            "at": hk(row.created_at).isoformat() if row.created_at else None,
+            "at": local(row.created_at, zone).isoformat() if row.created_at else None,
             "user_name": display_name(row.user) if row.user else None,
             "action": PUBLISHED if row.action == PUBLISHED else PUBLISH_FAILED,
             "details": details,

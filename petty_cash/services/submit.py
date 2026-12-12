@@ -23,6 +23,7 @@ from django.db import transaction
 from minty_db.enums import ReportStatus
 from minty_db.models import Report, ReportExpense
 
+from petty_cash.days import today
 from petty_cash.money import cents
 from petty_cash.services.cash import NEGATIVE, difference, expected_cash
 from petty_cash.services.denominations import refresh_cash_stock
@@ -82,7 +83,7 @@ def _check(report: Report) -> None:
         first = missing[0]
         raise SubmitRefused(f"Finish {STEP_NAMES[first]} before you submit the day.",
                             "cash_count" if first == "deposit" else first)
-    problem = future_date_error(report.transaction_date)
+    problem = future_date_error(report.transaction_date, today(report.entity_id))
     if problem:
         raise SubmitRefused(problem, "dashboard")
     if expected_cash(report) < 0:

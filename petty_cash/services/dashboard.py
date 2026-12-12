@@ -107,7 +107,7 @@ def dashboard_state(entity_id: str) -> dict:
         for r in published_rows
     }
 
-    today_iso = today().isoformat()
+    today_iso = today(entity_id).isoformat()
     latest_iso = latest_report.transaction_date.isoformat() if latest_report else None
     missing = missing_slots(entity_id)
 
@@ -131,7 +131,7 @@ def dashboard_state(entity_id: str) -> dict:
         "today_is_latest_report": today_iso == latest_iso,
         "has_complete_xero_settings": not missing,
         "missing_settings_fields": missing,
-        "server_today_hk": today_iso,
+        "server_today": today_iso,
         "currency_code": currency_code,
     }
 

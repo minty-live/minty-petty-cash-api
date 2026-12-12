@@ -11,7 +11,7 @@ from django.db.models import Q
 from minty_db.enums import ReportStatus
 from minty_db.models import Report, ReportHistory, User
 
-from petty_cash.days import hk
+from petty_cash.days import entity_zone, local
 
 #: The history page's filter chips -> the Status pills each keeps (``report_page.report_status``).
 STATUS_FILTERS = ("draft", "submitted", "published", "failed")
@@ -102,8 +102,8 @@ def change_text(field: str | None, old: str | None, new: str | None) -> str:
 def changes_since_publish(reports) -> dict:
     """``{report id: {items: [{text, by, at}], more}}`` for the rows that read "Updated": the
     history lines written since the report's last publish (``published_at``), newest first - one
-    query for the page. ``by`` is a first name (None when the line names nobody), ``at`` Hong Kong
-    time (ISO)."""
+    query for the page. ``by`` is a first name (None when the line names nobody), ``at`` on the
+    entity's clock (ISO)."""
     updated = [r for r in reports if r.publishing_status == "completed" and not r.xero_integrated
                and str(r.status or "submitted") != "draft"]
     if not updated:
@@ -117,6 +117,7 @@ def changes_since_publish(reports) -> dict:
     lines = (ReportHistory.objects.filter(since).exclude(_NOT_CHANGES).select_related("user")
              .order_by("-created_at", "-id"))
     answer = {str(r.id): {"items": [], "more": 0} for r in updated}
+    zone = entity_zone(updated[0].entity_id)  # one entity's reports
     for line in lines:
         entry = answer[str(line.report_id)]
         if len(entry["items"]) >= CHANGES_SHOWN:
@@ -125,6 +126,6 @@ def changes_since_publish(reports) -> dict:
         entry["items"].append({
             "text": change_text(line.field_changed, line.old_value, line.new_value),
             "by": (line.user.first_name or None) if line.user else None,
-            "at": hk(line.created_at).isoformat() if line.created_at else None,
+            "at": local(line.created_at, zone).isoformat() if line.created_at else None,
         })
     return answer

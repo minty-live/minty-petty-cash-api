@@ -11,10 +11,14 @@ sales methods here; the Xero cards forwarded to Flask. The country and currency 
 - ``GET /settings/xero``, ``PUT /settings/xero/mapping``, ``PUT /settings/xero/account-codes``: the
   Xero cards (``services/xero_cards.py``; done here since Phase 3 of the Flask retirement,
   2026-11-06 - forwarded to Flask until then). ``COA_VIEW`` to read, ``XERO_RIGHTS`` to save (403).
-- ``PUT /settings/opening`` ``{start_date, opening_balance}`` (the user, 2026-12-11): onboarding's start
-  date and opening balance, changed only while the company has NO report (a draft counts). The read's
-  ``opening`` is ``{start_date, opening_balance}`` until then and ``null`` after (the hub hides the
-  card); a save then is 409 ``REPORT_EXISTS``. ``ENTITY_UPDATE`` (an Accountant or an Admin).
+- ``PUT /settings/opening`` ``{start_date, opening_balance, remove_drafts?}`` (the user, 2026-12-11):
+  onboarding's start date and opening balance, changed until a report is SUBMITTED (the user,
+  2026-12-12; any status beyond a draft). The read's ``opening`` is always sent: ``locked`` once one
+  is (the hub shows the card locked; blanks then filled from the first report) and a save then is 409
+  ``REPORT_EXISTS``; ``draft_dates`` the drafts a change would remove - a save that changes something
+  while they exist is 409 ``DRAFT_EXISTS`` ``{draft_dates}`` unless ``remove_drafts: true`` (the
+  person confirmed), which removes them. The day may be after today. Every change is written to
+  ``pettycash_settings_history``. ``ENTITY_UPDATE`` (an Accountant or an Admin).
 
 Every write answers the whole settings payload with a ``message``. Name lengths are the schema's -
 ``sale_info.sale_name`` and ``value_name`` are 80 characters, and a new method's ``value_name`` is
@@ -27,7 +31,7 @@ from __future__ import annotations
 import uuid
 
 from django.http import JsonResponse
-from minty_db.models import Entity, EntityPettycashSettings, SaleInfo
+from minty_db.models import Entity, EntityPettycashSettings, Report, SaleInfo
 from ninja import Router
 
 from core.exceptions import Refused
@@ -37,9 +41,13 @@ from petty_cash.routes._input import json_body
 from petty_cash.routes.opening import company_currency, currency_places, read_starting_cash
 from petty_cash.services import xero_cards
 from petty_cash.services.opening import (
-    OPENING_TOO_LATE,
-    OpeningTooLate,
-    opening_locked,
+    DRAFT_IN_THE_WAY,
+    OPENING_CARRIED,
+    DraftsInTheWay,
+    OpeningCarried,
+    draft_days,
+    long_day,
+    opening_carried,
     update_opening,
 )
 from petty_cash.services.sales import sales_groups, sales_parts, set_sales_parts
@@ -102,6 +110,7 @@ def settings_payload(request) -> dict:
     entity_id = request.company.id
     org = Entity.objects.get(id=entity_id)
     may_view_sales = _may(request, "SALES_METHOD_VIEW")
+    locked = opening_carried(entity_id)
     return {
         "sales_methods": methods(entity_id) if may_view_sales else {t: [] for t in TYPES},
         "available": available(entity_id) if may_view_sales else {t: [] for t in TYPES},
@@ -111,8 +120,9 @@ def settings_payload(request) -> dict:
         "sales_parts": sales_parts(entity_id),
         # a disconnect keeps the organisation (Xero optional, 2026-11-10): the status says connected
         "xero_connected": bool(org.xero_org_id) and org.status != "disconnected",
-        # onboarding's start date and opening balance, until the first report (the user, 2026-12-11)
-        "opening": None if opening_locked(entity_id) else _opening(entity_id),
+        # onboarding's start date and opening balance (the user, 2026-12-11): changed until a report
+        # is submitted, then locked - still shown (the user, 2026-12-12)
+        "opening": _opening(entity_id, locked),
         "permissions": {
             "edit_xero": _may(request, *XERO_RIGHTS),
             "view_sales_methods": may_view_sales,
@@ -121,22 +131,34 @@ def settings_payload(request) -> dict:
             "remove_sales_method": _may(request, "SALES_METHOD_DELETE"),
             "reorder_sales_methods": _may(request, "SALES_METHOD_REORDER"),
             "edit_sales_accounts": _may(request, "SALES_METHOD_UPDATE"),
-            "edit_opening": _may(request, "ENTITY_UPDATE"),
+            "edit_opening": not locked and _may(request, "ENTITY_UPDATE"),
         },
     }
 
 
-def _opening(entity_id) -> dict:
+def _opening(entity_id, locked: bool) -> dict:
     """Not set (onboarding's "Skip for now") is null, never 0. The currency the amount is typed in
-    (its code and places; null before one is chosen - the save is then 409)."""
+    (its code and places; null before one is chosen - the save is then 409). ``draft_dates``: the
+    drafts a change removes (empty once locked). Once ``locked`` (a report beyond a draft), a value
+    never saved - an entity reporting before onboarding asked - is the
+    first report's day or opening balance (the user, 2026-12-12); a saved value comes first."""
     row = EntityPettycashSettings.objects.filter(entity_id=entity_id).first()
     day = row.start_date if row else None
+    balance = row.opening_balance if row else None
+    if locked and (day is None or balance is None):
+        first = (Report.objects.filter(entity_id=entity_id).order_by("transaction_date")
+                 .values("transaction_date", "opening_balance").first())
+        if first:
+            day = day if day is not None else first["transaction_date"]
+            balance = balance if balance is not None else first["opening_balance"]
     currency = company_currency(entity_id)
     return {
         "start_date": day.isoformat() if day else None,
-        "opening_balance": out_or_none(row.opening_balance if row else None),
+        "opening_balance": out_or_none(balance),
         "currency_code": (currency.currency_code or "").strip() if currency else None,
         "decimal_places": currency_places(currency) if currency else None,
+        "locked": locked,
+        "draft_dates": [] if locked else [d.isoformat() for d in draft_days(entity_id)],
     }
 
 
@@ -187,17 +209,29 @@ def _xero(request, action: str, body):
 
 @router.put("/settings/opening")
 def save_opening(request):
-    """``{start_date, opening_balance}``: the first report's question's rules, but overwriting -
-    Settings is where a wrong onboarding answer is fixed, so no ``OPENING_SET``."""
+    """``{start_date, opening_balance, remove_drafts?}``: the first report's question's rules, but
+    overwriting - Settings is where a wrong onboarding answer is fixed, so no ``OPENING_SET``. A
+    submitted report: 409 ``REPORT_EXISTS``. Drafts only: 409 ``DRAFT_EXISTS`` until
+    ``remove_drafts`` is true (a JSON true, nothing else), then they go with the save."""
     if not _may(request, "ENTITY_UPDATE"):
         raise Refused(NO_RIGHT, 403)
     entity_id = request.company.id
-    day, balance = read_starting_cash(entity_id, json_body(request))
+    body = json_body(request)
+    day, balance = read_starting_cash(entity_id, body)
+    remove = body.get("remove_drafts", False)
+    if not isinstance(remove, bool):
+        raise Refused("remove_drafts is true or false.", 422)
     try:
-        update_opening(entity_id, day, balance)
-    except OpeningTooLate:
-        raise Refused(OPENING_TOO_LATE, 409, code="REPORT_EXISTS") from None
-    return _answer(request, "Your start date and opening balance are saved.")
+        removed = update_opening(entity_id, day, balance, request.auth_user, remove_drafts=remove)
+    except OpeningCarried:
+        raise Refused(OPENING_CARRIED, 409, code="REPORT_EXISTS") from None
+    except DraftsInTheWay as drafts:
+        raise Refused(DRAFT_IN_THE_WAY.format(day=", ".join(long_day(d) for d in drafts.days)), 409,
+                      code="DRAFT_EXISTS", draft_dates=[d.isoformat() for d in drafts.days]) from None
+    message = "Your start date and opening balance are saved."
+    if removed:
+        message += f" The draft report for {', '.join(long_day(d) for d in removed)} was removed."
+    return _answer(request, message)
 
 
 NO_SALES_ACCOUNT = "No sales account is ticked yet. Tick at least one to continue."

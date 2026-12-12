@@ -35,7 +35,7 @@ from ninja import Router
 
 from core.exceptions import Refused
 from core.policy import Permission, can_delete_report, has_permission, report_edit_rule
-from petty_cash.days import hk
+from petty_cash.days import entity_zone, local
 from petty_cash.money import out
 from petty_cash.routes.close import _iso
 from petty_cash.routes.report import _report
@@ -102,6 +102,7 @@ def history(request):
     latest_id = data["latest_report_id"]
     last = last_submitted(entity_id)  # a draft dated before it is stale: deletable, never latest
     changes = changes_since_publish(data["reports"])  # the Updated badge's (i), one query
+    zone = entity_zone(entity_id)
 
     rows = []
     for report in data["reports"]:
@@ -121,9 +122,9 @@ def history(request):
             "total_expenses": out(report.expense_total),
             "submitted_by": data["first_names"].get(report.created_by) or None,
             "published_by": data["first_names"].get(data["publishers"].get(report.id)) or None,
-            "created_at": _iso(hk(report.created_at)),  # when the day was started - a draft's only time
-            "submitted_at": _iso(hk(report.submitted_at)),
-            "published_at": _iso(hk(report.published_at)),
+            "created_at": _iso(local(report.created_at, zone)),  # when the day was started - a draft's only time
+            "submitted_at": _iso(local(report.submitted_at, zone)),
+            "published_at": _iso(local(report.published_at, zone)),
             # a row already publishing when the list loads can be watched (GET .../publishing-status)
             "publishing_status": str(report.publishing_status) if report.publishing_status is not None else None,
             # it has been to Xero, even if edited since: the delete warns (as GET /reports/{id})

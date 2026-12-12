@@ -9,8 +9,8 @@ from decimal import Decimal
 import pytest
 from minty_db.enums import EntityRole
 from minty_db.models import EntityPettycashSettings, Report, ReportHistory, UserEntity
+from minty_shared.time import today_in as today  # an entity with no zone: Hong Kong
 
-from petty_cash.days import today
 from petty_cash.tests.conftest import headers, make_report, make_user, set_starting_cash, url
 
 pytestmark = pytest.mark.django_db
@@ -119,7 +119,7 @@ def test_save_next_creates_the_draft_from_the_servers_opening(client, shop):
 
 
 def test_save_exit_keeps_the_draft_on_opening(client, shop):
-    set_starting_cash(shop.entity)
+    set_starting_cash(shop.entity, start=D3)
     body = _put(client, shop, _body(D3, action="exit")).json()
 
     assert body["next"] == "dashboard" and body["current_section"] == "opening"
@@ -127,7 +127,7 @@ def test_save_exit_keeps_the_draft_on_opening(client, shop):
 
 
 def test_saving_again_updates_the_same_draft_without_touching_its_closing(client, shop):
-    set_starting_cash(shop.entity)
+    set_starting_cash(shop.entity, start=D3)
     first = _put(client, shop, _body(D3, cash_addition=10)).json()
     Report.objects.filter(id=first["draft_id"]).update(closing_balance=999, current_section="expenses",
                                                       completed_sections=["opening", "sales"])
@@ -157,13 +157,29 @@ def test_a_day_out_of_sequence_is_a_409_for_the_dashboard(client, shop):
 
 
 def test_a_future_day_is_refused(client, shop):
-    set_starting_cash(shop.entity)
+    make_report(shop.entity, D3, created_by=shop.owner.id, closing_balance=1)
     resp = _put(client, shop, _body(TODAY + timedelta(days=1)))
 
     assert resp.status_code == 409
     assert resp.json()["error"] == (
         f"Transaction date cannot be in the future. You can only create reports for dates up to {TODAY}."
     )
+
+
+def _day(d):
+    return f"{d.day} {d:%b %Y}"
+
+
+def test_a_future_start_date_opens_on_that_day(client, shop):
+    """The user, 2026-12-12: not before the start date; the sentence says the day it opens."""
+    later = TODAY + timedelta(days=2)
+    _onboarded(shop, opening=1000, start=later)
+
+    resp = _put(client, shop, _body(later))
+
+    assert resp.status_code == 409
+    assert resp.json() == {"error": f"Your first report opens on {_day(later)}, your start date.", "to": "dashboard"}
+    assert _row(shop, later) is None
 
 
 def test_a_negative_opening_is_refused_back_to_the_page(client, shop):
@@ -234,21 +250,42 @@ def _onboarded(shop, *, opening=None, start=None):
 
 
 def test_a_first_report_opens_and_is_saved_at_the_onboarding_balance(client, shop):
-    _onboarded(shop, opening=500, start=D2)
+    """The user, 2026-12-12: start date 3 Dec, opening balance HKD 1,000 - the first report is 3 Dec at 1,000."""
+    _onboarded(shop, opening=1000, start=D2)
 
-    assert _get(client, shop, D3).json()["starting_cash_balance"] == 500.0
-    assert _put(client, shop, _body(D3, cash_addition=20)).status_code == 200
-    row = _row(shop, D3)
-    assert (row.opening_balance, row.adjusted_opening_balance) == (500, 520)
+    assert _get(client, shop, D2).json()["starting_cash_balance"] == 1000.0
+    assert _put(client, shop, _body(D2, cash_addition=20)).status_code == 200
+    row = _row(shop, D2)
+    assert (row.opening_balance, row.adjusted_opening_balance) == (1000, 1020)
 
 
-def test_a_first_report_before_the_onboarding_start_is_a_409(client, shop):
-    _onboarded(shop, start=D2)
+@pytest.mark.parametrize("day", ["before", "after"])
+def test_a_first_report_on_another_day_than_the_start_date_is_a_422(client, shop, day):
+    """The server keeps the rule, so an old page or a direct call cannot get round it."""
+    _onboarded(shop, opening=1000, start=D2)
 
-    resp = _put(client, shop, _body(D1))
+    resp = _put(client, shop, _body(D1 if day == "before" else D3))
 
-    assert resp.status_code == 409
-    assert resp.json() == {"error": f"Transaction date must be on or after your onboarding date ({D2}).", "to": "dashboard"}
+    assert resp.status_code == 422
+    assert resp.json() == {
+        "error": f"Your first report must be for your start date, {_day(D2)}. "
+                 "To start from another day, change the start date in Settings.",
+        "code": "FIRST_DAY_ONLY",
+        "start_date": D2.isoformat(),
+        "to": "dashboard",
+    }
+    assert not Report.objects.filter(entity_id=shop.entity.id).exists()
+
+
+def test_after_the_first_submitted_report_the_next_day_follows_as_before(client, shop):
+    _onboarded(shop, opening=1000, start=D1)
+    make_report(shop.entity, D1, created_by=shop.owner.id, closing_balance=1000)
+
+    assert _put(client, shop, _body(D3)).status_code == 409  # not the next day
+    resp = _put(client, shop, _body(D2))
+
+    assert resp.status_code == 200, resp.content
+    assert _row(shop, D2).opening_balance == 1000  # the day before's closing
 
 
 # --- no date: the latest draft of the last 7 days stands in ------------------------------------------

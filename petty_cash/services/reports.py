@@ -27,7 +27,7 @@ from minty_db.models import (
     User,
 )
 
-from petty_cash.days import hk, today
+from petty_cash.days import entity_zone, local
 from petty_cash.money import cents
 from petty_cash.people import display_name
 
@@ -108,13 +108,13 @@ class StepAlreadySaved(Exception):
 
 def check_version(report: Report, opened) -> None:
     """On the LOCKED row: a save opened from another version than the row's is refused with who
-    saved it and when (the report's ``updated_at``, Hong Kong time, as report history writes it).
+    saved it and when (the report's ``updated_at``, on the entity's clock).
     ``NOT_SENT`` is not checked (a page from before the check)."""
     if opened is NOT_SENT or opened == report.edit_version:
         return
     saver = User.objects.filter(id=report.saved_by_user_id).first() if report.saved_by_user_id else None
     name = display_name(saver) if saver is not None else "someone else"
-    raise StepAlreadySaved(STEP_SAVED.format(name=name, time=f"{hk(report.updated_at):%H:%M}"))
+    raise StepAlreadySaved(STEP_SAVED.format(name=name, time=f"{local(report.updated_at, entity_zone(report.entity_id)):%H:%M}"))
 
 
 def mark_saved(report: Report, user) -> None:
@@ -166,9 +166,8 @@ def first_report_defaults(entity_id) -> tuple[Decimal, object]:
     return cents(row.opening_balance), row.start_date
 
 
-def future_date_error(day, today_=None) -> str | None:
-    """No report may be dated after Hong Kong's today."""
-    today_ = today_ or today()
+def future_date_error(day, today_) -> str | None:
+    """No report may be dated after the entity's today (``days.today(entity_id)``)."""
     if day and day > today_:
         return (
             "Transaction date cannot be in the future. You can only create "

@@ -102,8 +102,6 @@ LANGUAGE_CODE = "en-us"
 USE_I18N = False
 USE_TZ = True
 TIME_ZONE = "UTC"
-#: The reporting day is Hong Kong's (Flask's ``models.db.tz``): "today" for the date rules.
-REPORT_TZ = "Asia/Hong_Kong"
 
 # ---------------------------------------------------------------------------
 # Receipts - Backblaze B2 through the S3 API, one URL (``S3_URL``, Flask's).

@@ -257,7 +257,7 @@ def _read_receipt(entity_id, user_id, data: bytes, mime: str, report_date: date 
     elif answer["suggestions"]:
         # another currency: converted at Frankfurter's rate (owner, 2026-11-19) - after the read,
         # outside the model's failover, so it is asked once
-        now = today()
+        now = today(entity_id)
         answer["suggestions"] = fx.exchange_for(
             answer["suggestions"], report_date=report_date or now, today=now, places=2, max_amount=_MAX_AMOUNT,
             fetch=fx.frankfurter_rate,

@@ -18,13 +18,14 @@ from minty_db.models import (
     Entity,
     EntityPettycashSettings,
     EntitySaleSetting,
+    PettycashSettingsHistory,
     Report,
     ReportSale,
     SaleInfo,
     UserEntity,
 )
+from minty_shared.time import today_in as today  # an entity with no zone: Hong Kong
 
-from petty_cash.days import today
 from petty_cash.tests.conftest import (
     headers,
     make_currency,
@@ -530,8 +531,10 @@ def test_a_cashier_cannot_save_the_card(client, shop, methods, cash):
 
 # --- the start date and opening balance, until the first report (the user, 2026-12-11) -------------
 #
-# Editable in the hub's Petty Cash Settings only while the entity has NO report - a draft counts.
-# Once one exists the read sends ``opening: null`` (the card is not shown) and a save is 409.
+# Editable in the hub's Petty Cash Settings until a report is SUBMITTED (the user, 2026-12-12): then the
+# read still sends ``opening``, ``locked`` (the card stays, locked), blanks filled from the first
+# report, and a save is 409. A draft alone does not lock it: a change removes the draft, but only
+# when the save says so (``remove_drafts``) - else 409 DRAFT_EXISTS. Every change is audited.
 
 def _opening_row(shop):
     return EntityPettycashSettings.objects.filter(entity_id=shop.entity.id).first()
@@ -547,7 +550,8 @@ def test_the_read_carries_the_opening_while_there_is_no_report(client, shop):
     body = call(client, shop, "get", "/settings").json()
 
     assert body["opening"] == {"start_date": "2026-12-01", "opening_balance": 350.5,
-                               "currency_code": "HKD", "decimal_places": 2}
+                               "currency_code": "HKD", "decimal_places": 2, "locked": False,
+                               "draft_dates": []}
     assert body["permissions"]["edit_opening"] is True
 
 
@@ -558,17 +562,131 @@ def test_a_skipped_opening_reads_as_not_set_never_zero(client, shop):
     assert (opening["start_date"], opening["opening_balance"]) == (None, None)
 
 
-@pytest.mark.parametrize("status", ["draft", "submitted"])
-def test_any_report_hides_the_opening_and_refuses_its_save(client, shop, status):
-    set_starting_cash(shop.entity, opening=100, start=date(2026, 12, 1))
-    make_report(shop.entity, date(2026, 12, 1), status=status)
+def _history(shop):
+    return list(PettycashSettingsHistory.objects.filter(entity_id=shop.entity.id)
+                .order_by("field").values_list("field", "old_value", "new_value", "user_id"))
 
-    assert call(client, shop, "get", "/settings").json()["opening"] is None
-    resp = _save_opening(client, shop, {"start_date": "2026-12-02", "opening_balance": 5})
+
+@pytest.mark.parametrize("status", ["submitted", "published"])
+def test_a_submitted_report_locks_the_opening_and_refuses_its_save(client, shop, status):
+    set_starting_cash(shop.entity, opening=100, start=date(2026, 12, 1))
+    make_report(shop.entity, date(2026, 12, 1), status=status, opening_balance=Decimal("70.00"))
+    make_report(shop.entity, date(2026, 12, 2), status="draft")
+
+    body = call(client, shop, "get", "/settings").json()
+    # still sent, locked, the saved values (not the report's); no draft offered for removal
+    assert body["opening"] == {"start_date": "2026-12-01", "opening_balance": 100.0,
+                               "currency_code": "HKD", "decimal_places": 2, "locked": True,
+                               "draft_dates": []}
+    assert body["permissions"]["edit_opening"] is False
+    resp = _save_opening(client, shop, {"start_date": "2026-12-02", "opening_balance": 5, "remove_drafts": True})
 
     assert resp.status_code == 409 and resp.json()["code"] == "REPORT_EXISTS"
+    assert resp.json()["error"] == (
+        "A report has already been submitted, so your opening balance has been carried forward. "
+        "The start date and opening balance can't be changed any more.")
     row = _opening_row(shop)
     assert (row.start_date, row.opening_balance) == (date(2026, 12, 1), Decimal("100.00"))
+    assert Report.objects.filter(entity_id=shop.entity.id).count() == 2  # the draft stays too
+    assert _history(shop) == []
+
+
+def test_a_draft_alone_leaves_the_opening_open_and_names_itself(client, shop):
+    set_starting_cash(shop.entity, opening=100, start=date(2026, 12, 1))
+    make_report(shop.entity, date(2026, 12, 1), status="draft")
+
+    body = call(client, shop, "get", "/settings").json()
+
+    assert (body["opening"]["locked"], body["opening"]["draft_dates"]) == (False, ["2026-12-01"])
+    assert body["permissions"]["edit_opening"] is True
+
+
+def test_a_change_over_a_draft_asks_first_and_writes_nothing(client, shop):
+    set_starting_cash(shop.entity, opening=100, start=date(2026, 12, 1))
+    draft = make_report(shop.entity, date(2026, 12, 1), status="draft")
+
+    resp = _save_opening(client, shop, {"start_date": "2026-12-03", "opening_balance": 100})
+
+    assert resp.status_code == 409
+    assert resp.json() == {
+        "error": "Your draft report for 1 Dec 2026 was started from the current start date and opening "
+                 "balance. Saving removes it.",
+        "code": "DRAFT_EXISTS",
+        "draft_dates": ["2026-12-01"],
+    }
+    assert Report.objects.filter(id=draft.id).exists()
+    assert _opening_row(shop).start_date == date(2026, 12, 1)
+    assert _history(shop) == []
+
+
+@pytest.mark.parametrize("change", ["start_date", "opening_balance"])
+def test_a_confirmed_change_removes_the_draft_and_is_audited(client, shop, change):
+    set_starting_cash(shop.entity, opening=100, start=date(2026, 12, 1))
+    draft = make_report(shop.entity, date(2026, 12, 1), status="draft")
+    body = {"start_date": "2026-12-03" if change == "start_date" else "2026-12-01",
+            "opening_balance": 250 if change == "opening_balance" else 100, "remove_drafts": True}
+
+    resp = _save_opening(client, shop, body)
+
+    assert resp.status_code == 200, resp.json()
+    assert resp.json()["message"] == (
+        "Your start date and opening balance are saved. The draft report for 1 Dec 2026 was removed.")
+    assert not Report.objects.filter(id=draft.id).exists()
+    assert resp.json()["opening"]["draft_dates"] == []
+    old, new = ("2026-12-01", "2026-12-03") if change == "start_date" else ("100.00", "250.00")
+    assert _history(shop) == [(change, old, new, shop.owner.id)]
+
+
+def test_no_change_over_a_draft_keeps_it_and_writes_nothing(client, shop):
+    set_starting_cash(shop.entity, opening=100, start=date(2026, 12, 1))
+    draft = make_report(shop.entity, date(2026, 12, 1), status="draft")
+
+    resp = _save_opening(client, shop, {"start_date": "2026-12-01", "opening_balance": 100})
+
+    assert resp.status_code == 200, resp.json()
+    assert Report.objects.filter(id=draft.id).exists()
+    assert _history(shop) == []
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_remove_drafts_is_true_or_false_only(client, shop, value):
+    set_starting_cash(shop.entity, opening=100, start=date(2026, 12, 1))
+    make_report(shop.entity, date(2026, 12, 1), status="draft")
+
+    resp = _save_opening(client, shop, {"start_date": "2026-12-03", "opening_balance": 100, "remove_drafts": value})
+
+    assert resp.status_code == 422
+    assert Report.objects.filter(entity_id=shop.entity.id).exists()
+
+
+def test_a_start_date_after_today_is_taken(client, shop):
+    later = today() + timedelta(days=10)
+
+    resp = _save_opening(client, shop, {"start_date": later.isoformat(), "opening_balance": 50})
+
+    assert resp.status_code == 200, resp.json()
+    assert _opening_row(shop).start_date == later
+
+
+def test_a_locked_opening_never_saved_reads_the_first_report(client, shop):
+    """An entity reporting before onboarding asked: the first report's day and opening balance."""
+    make_report(shop.entity, date(2026, 11, 5), opening_balance=Decimal("250.00"))
+    make_report(shop.entity, date(2026, 11, 2), opening_balance=Decimal("120.50"))
+    make_report(shop.entity, date(2026, 11, 9), opening_balance=Decimal("300.00"))
+
+    opening = call(client, shop, "get", "/settings").json()["opening"]
+
+    assert (opening["start_date"], opening["opening_balance"], opening["locked"]) == (
+        "2026-11-02", 120.5, True)
+
+
+def test_a_locked_opening_fills_only_what_was_never_saved(client, shop):
+    EntityPettycashSettings.objects.create(entity_id=shop.entity.id, start_date=date(2026, 10, 30))
+    make_report(shop.entity, date(2026, 11, 2), opening_balance=Decimal("120.50"))
+
+    opening = call(client, shop, "get", "/settings").json()["opening"]
+
+    assert (opening["start_date"], opening["opening_balance"]) == ("2026-10-30", 120.5)
 
 
 def test_an_accountant_changes_the_opening_and_the_skip_is_cleared(client, shop):
@@ -584,6 +702,10 @@ def test_an_accountant_changes_the_opening_and_the_skip_is_cleared(client, shop)
     assert resp.json()["message"] == "Your start date and opening balance are saved."
     row = _opening_row(shop)
     assert (row.start_date, row.opening_balance, row.opening_skipped_at) == (day, Decimal("1234.50"), None)
+    accountant = UserEntity.objects.get(entity_id=shop.entity.id, role=EntityRole.ACCOUNTANT).user_id
+    # who, old -> new: never set before
+    assert _history(shop) == [("opening_balance", None, "1234.50", accountant),
+                              ("start_date", None, day.isoformat(), accountant)]
 
 
 def test_settings_overwrite_a_saved_opening(client, shop):
@@ -611,7 +733,6 @@ def test_a_cashier_may_not_change_the_opening(client, shop):
 @pytest.mark.parametrize("body", [
     {"opening_balance": 5},                                                    # no date
     {"start_date": "12/01/2026", "opening_balance": 5},                        # not a date
-    {"start_date": (today() + timedelta(days=1)).isoformat(), "opening_balance": 5},  # the future
     {"start_date": "2026-12-01"},                                              # blank amount
     {"start_date": "2026-12-01", "opening_balance": -1},                       # negative
     {"start_date": "2026-12-01", "opening_balance": 1.234},                    # HKD has 2 places

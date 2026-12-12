@@ -17,8 +17,8 @@ import pytest
 from django.utils import timezone
 from minty_db.enums import EntityRole
 from minty_db.models import CurrencyInfo, Entity, EntityPettycashSettings, Report, UserEntity
+from minty_shared.time import today_in as today  # an entity with no zone: Hong Kong
 
-from petty_cash.days import today
 from petty_cash.tests.conftest import headers, make_report, make_user, url
 
 pytestmark = pytest.mark.django_db
@@ -164,10 +164,12 @@ def test_bad_input_is_refused_and_nothing_is_saved(client, shop, body, error):
     assert _settings(shop) is None
 
 
-def test_a_future_start_date_is_refused(client, shop):
-    resp = _set(client, shop, {"start_date": (TODAY + timedelta(days=1)).isoformat(), "opening_balance": 10})
-    assert resp.status_code == 422
-    assert resp.json()["error"].startswith("Transaction date cannot be in the future.")
+def test_a_future_start_date_is_taken(client, shop):
+    """The user, 2026-12-12: a start date after today is allowed; the first report opens on it."""
+    later = TODAY + timedelta(days=5)
+    resp = _set(client, shop, {"start_date": later.isoformat(), "opening_balance": 10})
+    assert resp.status_code == 200, resp.content
+    assert resp.json()["start_date"] == later.isoformat()
 
 
 def test_whole_amounts_only_in_a_currency_without_decimals(client, shop):
