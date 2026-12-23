@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 
 import pytest
 import requests
+from django.db import connection
 from minty_db.enums import EntityRole
 from minty_db.models import (
     AccountInfo,
@@ -30,6 +31,7 @@ from minty_db.models import (
     ReportExpense,
     ReportExpenseAttachment,
     ReportHistory,
+    UiEvent,
     UserEntity,
     XeroContactSync,
 )
@@ -170,7 +172,7 @@ def threads(monkeypatch) -> list:
 
 @pytest.fixture
 def mapped(shop):
-    """A company connected to Xero with all nine Petty Cash slots mapped."""
+    """A company connected to Xero with all ten Petty Cash slots mapped."""
     Entity.objects.filter(id=shop.entity.id).update(xero_org_id=ORG, status="connected")
     shop.entity.refresh_from_db()
 
@@ -184,6 +186,8 @@ def mapped(shop):
     EntityPettycashSettings.objects.create(
         entity_id=shop.entity.id,
         pettycash_account_id=account("091", "Petty Cash").id, bank_account_id=account("090", "Deposit Bank").id,
+        # cash is added from another bank than the deposit goes to (2026-12-21)
+        cash_addition_bank_account_id=account("093", "Cash Withdrawal Bank").id,
         cash_sale_account_id=account("200", "Sales", "REVENUE").id,
         director_account_id=account("880", "Director", "EQUITY").id,
         discrepancy_account_id=account("420", "Cash Over Short", "EXPENSE").id,
@@ -233,6 +237,23 @@ def _publish(client, shop, report_id, user=None):
 
 def _status(client, shop, report_id):
     return client.get(url(shop.entity.id, f"/reports/{report_id}/publishing-status"), headers=headers(shop.owner.id))
+
+
+#: ui_event rows are written with Postgres SQL into the schema: the SQLite run checks none.
+PG = connection.vendor == "postgresql"
+
+
+def _job_errors():
+    """The publish's job_error rows in ui_event (the storm counter starts again each time)."""
+    return list(UiEvent.objects.filter(event_type="job_error").values(
+        "service", "job_name", "error_class", "error_code", "error_message", "entity_id", "user_id"))
+
+
+@pytest.fixture(autouse=True)
+def _no_storm():
+    from minty_shared.django import ui_events
+
+    ui_events.storm.reset()
 
 
 def _run(shop, report, prior=None):
@@ -325,12 +346,12 @@ def test_incomplete_xero_settings_are_refused(client, shop, xero, threads):
     resp = _publish(client, shop, report.id)
     assert resp.status_code == 400
     assert resp.json() == {
-        "error": "Finish Petty Cash Settings before publishing: Main Bank Account, Deposit Bank Account, Cash Sale "
-                 "Account, Cash Sales contact, Owners Account, Director / Responsible person, Discrepancy Account, "
+        "error": "Finish Petty Cash Settings before publishing: Main Bank Account, Deposit Bank Account, Cash "
+                 "Addition Bank Account, Cash Sale Account, Cash Sales contact, Owners Account, Director / Responsible person, Discrepancy Account, "
                  "Discrepancy Bank Account, Discrepancy contact.",
         "code": "settings_incomplete",
-        "missing": ["Main Bank Account", "Deposit Bank Account", "Cash Sale Account", "Cash Sales contact",
-                    "Owners Account", "Director / Responsible person", "Discrepancy Account",
+        "missing": ["Main Bank Account", "Deposit Bank Account", "Cash Addition Bank Account", "Cash Sale Account",
+                    "Cash Sales contact", "Owners Account", "Director / Responsible person", "Discrepancy Account",
                     "Discrepancy Bank Account", "Discrepancy contact"]}
 
 
@@ -423,13 +444,15 @@ def test_a_whole_day_goes_into_xero_and_the_report_reads_published(mapped, xero)
         ("published", mapped.owner.id)]
 
     withdrawal, deposit = xero.sent("POST", "BankTransfers")
+    # a company cash addition comes from the cash addition bank; the deposit goes to the deposit bank
     assert withdrawal == {"BankTransfers": [{
-        "FromBankAccount": {"AccountID": "acc-090", "CurrencyCode": "HKD"},
+        "FromBankAccount": {"AccountID": "acc-093", "CurrencyCode": "HKD"},
         "ToBankAccount": {"AccountID": "acc-091", "CurrencyCode": "HKD"},
         "Date": D3.isoformat(), "Amount": 50.0, "Reference": f"MT{D3:%Y%m%d}Withdrawal"}]}
     assert deposit["BankTransfers"][0]["Reference"] == f"MT{D3:%Y%m%d}Deposit"
     assert (deposit["BankTransfers"][0]["FromBankAccount"]["AccountID"], deposit["BankTransfers"][0]["Amount"]) == (
         "acc-091", 150.0)
+    assert deposit["BankTransfers"][0]["ToBankAccount"]["AccountID"] == "acc-090"
 
     invoice, = xero.sent("PUT", "Invoices")
     assert invoice["Invoices"][0]["Contact"] == {"ContactID": "con-cash"}
@@ -534,6 +557,59 @@ def test_no_currency_sends_no_expense_or_sales_either(mapped, xero):
     assert len(texts) == 2 and all(t.endswith("the entity's currency is not chosen") for t in texts)
 
 
+def _currency_refusal(message="The currency code HKD is not valid for bank account 33333"):
+    return _Response(400, {"Elements": [{"ValidationErrors": [{"Message": message}]}]})
+
+
+def _failure_texts(report):
+    failure = ReportHistory.objects.get(report_id=report.id, action="publish_failed")
+    return [i["text"] for i in json.loads(failure.new_value)]
+
+
+def test_a_currency_refusal_when_xero_uses_the_entitys_currency_names_the_bank_account(mapped, xero):
+    """2026-12-22: the organisation already uses the entity's currency (the start compared them), so a
+    currency refusal is a mapped bank account in another currency - not "change the entity's currency"."""
+    from petty_cash.xero.errors import XERO_ACCOUNT_CURRENCY
+
+    xero.answers[("POST", "BankTransfers")] = _currency_refusal()
+    report = _run(mapped, _report(mapped, bank_deposit=150))
+    assert report.publishing_status == "failed"
+    assert _failure_texts(report) == [f"Deposit — {XERO_ACCOUNT_CURRENCY.format(currency='HKD')}"]
+
+
+@pytest.mark.parametrize("organisation", [
+    _Response(200, {"Organisations": [{"OrganisationID": ORG, "Name": "Acme Ltd", "BaseCurrency": "USD"}]}),
+    _Response(200, {"Organisations": [{"OrganisationID": ORG, "Name": "Acme Ltd"}]}),
+    _Response(503, {}),
+])
+def test_a_currency_refusal_keeps_change_the_entitys_currency_unless_xero_matches(mapped, xero, organisation):
+    """Another base currency, or none Xero will tell: the sentence stays the entity's currency one."""
+    from petty_cash.xero.errors import XERO_CURRENCY
+
+    xero.answers[("POST", "BankTransfers")] = _currency_refusal("Organisation is not subscribed to currency HKD")
+    xero.answers[("GET", "Organisation")] = organisation
+    report = _run(mapped, _report(mapped, bank_deposit=150))
+    assert _failure_texts(report) == [f"Deposit — {XERO_CURRENCY}"]
+
+
+def test_a_clean_run_never_reads_the_organisations_currency(mapped, xero):
+    report, *_ = _full_day(mapped)
+    assert _run(mapped, report).publishing_status == "completed"
+    assert [c for c in xero.calls if c[1] == "Organisation"] == []
+
+
+def test_the_organisations_currency_is_read_once_per_run(mapped, xero):
+    from petty_cash.xero.errors import XERO_ACCOUNT_CURRENCY
+
+    xero.answers[("POST", "BankTransfers")] = _currency_refusal()
+    xero.answers[("POST", "BankTransactions")] = _currency_refusal()
+    report, *_ = _full_day(mapped)
+    report = _run(mapped, report)
+    texts = _failure_texts(report)
+    assert len(texts) > 1 and all(t.endswith(XERO_ACCOUNT_CURRENCY.format(currency="HKD")) for t in texts)
+    assert len([c for c in xero.calls if c[1] == "Organisation"]) == 1
+
+
 # ---- failures --------------------------------------------------------------------------------
 
 
@@ -559,6 +635,11 @@ def test_a_refused_line_fails_the_publish_with_its_reason_and_the_rest_is_record
                       "expense_id": str(second.id), "deps": [], "failed_contact_id": "con-sup",
                       "module": "expenses"}]
     assert set(publish_record.load_record(report.id)["objects"]["expenses"]) == {str(first.id)}
+    # A job_error row with counts only: the reason names a contact and stays in the history.
+    assert not PG or _job_errors() == [{"service": "petty-cash-api", "job_name": "xero_publish_report",
+                              "error_class": "PublishIncomplete", "error_code": "XERO_PUBLISH_FAILED",
+                              "error_message": "<n> failed, <n> published", "entity_id": mapped.entity.id,
+                              "user_id": mapped.owner.id}]
 
 
 def test_a_selective_re_publish_retries_only_what_failed(mapped, xero):
@@ -598,12 +679,26 @@ def test_a_worker_with_no_token_fails_with_a_reason(mapped, xero, monkeypatch, r
     assert report.publishing_status == "failed"
     assert json.loads(ReportHistory.objects.get(report_id=report.id, action="publish_failed").new_value) == [
         {"text": reason}]
+    if PG:
+        (row,) = _job_errors()
+        assert (row["error_class"], row["error_code"]) == (
+            "XeroTokenUnavailable", "XERO_RECONNECT" if reconnect else "XERO_UNREACHABLE")
 
 
 def test_a_crash_never_leaves_the_report_publishing(mapped, xero, monkeypatch):
     report = _report(mapped, bank_deposit=10, publishing_status="publishing")
     monkeypatch.setattr(pub, "publish_report", lambda *a, **k: 1 / 0)
     assert _run(mapped, report).publishing_status == "failed"
+    if PG:
+        (row,) = _job_errors()
+        assert (row["job_name"], row["error_class"], row["entity_id"]) == (
+            "xero_publish_report", "ZeroDivisionError", mapped.entity.id)
+
+
+def test_a_whole_publish_writes_no_job_error(mapped, xero):
+    report, *_ = _full_day(mapped)
+    assert _run(mapped, report).publishing_status == "completed"
+    assert _job_errors() == []
 
 
 # ---- republishing ----------------------------------------------------------------------------
@@ -979,7 +1074,8 @@ def test_a_change_of_matches_in_progress_does_not_hold_a_publish(client, mapped,
 
 
 
-# ---- every sales account on the day's sales invoice (owner, 2026-11-17: "each sales should be tied") ----
+# ---- Cash Sales only on the day's sales invoice (the user, 2026-12-21: Electronic and Delivery sales are
+# not published to Xero, codes or not; 2026-11-17 to 2026-12-21 they were a line each) ----
 
 
 def _sale(shop, report, name, kind, amount):
@@ -999,7 +1095,7 @@ def _sale_codes(shop):
         delivery_sale_account_id=account("202", "Online Sales"))
 
 
-def test_electronic_and_delivery_sales_are_lines_on_the_days_sales_invoice(mapped, xero):
+def test_electronic_and_delivery_sales_are_not_published_even_with_their_codes(mapped, xero):
     _sale_codes(mapped)
     report = _report(mapped, cashsale_total=200, nocashsale_total=80)
     _sale(mapped, report, "Visa", "electronic", 50)
@@ -1007,9 +1103,7 @@ def test_electronic_and_delivery_sales_are_lines_on_the_days_sales_invoice(mappe
     _run(mapped, report)
     invoice, = xero.sent("PUT", "Invoices")
     lines = [(li["Description"], li["AccountCode"], li["LineAmount"]) for li in invoice["Invoices"][0]["LineItems"]]
-    assert lines == [(f"MT{D3:%Y%m%d}Cash Sales", "200", 200.0),
-                     (f"MT{D3:%Y%m%d}Electronic Payments", "201", 50.0),
-                     (f"MT{D3:%Y%m%d}Delivery Sales", "202", 30.0)]
+    assert lines == [(f"MT{D3:%Y%m%d}Cash Sales", "200", 200.0)]
     assert invoice["Invoices"][0]["Contact"] == {"ContactID": "con-cash"}
 
 
@@ -1021,13 +1115,13 @@ def test_a_sales_account_with_no_code_yet_is_left_out_as_before(mapped, xero):
     assert [li["AccountCode"] for li in invoice["Invoices"][0]["LineItems"]] == ["200"]
 
 
-def test_a_day_with_card_sales_and_no_cash_still_sends_its_line(mapped, xero):
+def test_a_day_with_card_and_delivery_sales_and_no_cash_sends_no_invoice(mapped, xero):
     _sale_codes(mapped)
-    report = _report(mapped, cashsale_total=0, nocashsale_total=50)
+    report = _report(mapped, cashsale_total=0, nocashsale_total=80)
     _sale(mapped, report, "Visa", "electronic", 50)
+    _sale(mapped, report, "Keeta", "delivery", 30)
     report = _run(mapped, report)
-    invoice, = xero.sent("PUT", "Invoices")
-    assert [(li["AccountCode"], li["LineAmount"]) for li in invoice["Invoices"][0]["LineItems"]] == [("201", 50.0)]
+    assert xero.sent("PUT", "Invoices") == []
     assert report.publishing_status == "completed"
 
 

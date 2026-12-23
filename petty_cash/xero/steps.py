@@ -33,7 +33,12 @@ from petty_cash.xero.contacts import (
     ensure_contact,
     xero_id_for,
 )
-from petty_cash.xero.errors import PublishFailureReason, translate_xero_error
+from petty_cash.xero.errors import (
+    XERO_CURRENCY,
+    PublishFailureReason,
+    currency_refusal,
+    translate_xero_error,
+)
 from petty_cash.xero.receipts import attach_receipt
 
 logger = logging.getLogger("petty-cash-api")
@@ -43,7 +48,7 @@ DEPS_CASH_SALES = [["contact", "cashsale_contact"], ["account", "cash_sale"]]
 DEPS_DISCREPANCY = [["contact", "discrepancy_contact"], ["account", "discrepancy_account"], ["account", "pettycash"]]
 DEPS_DEPOSIT = [["account", "pettycash"], ["account", "bank"]]
 DEPS_WITHDRAWAL_PERSONAL = [["contact", "director_contact"], ["account", "director"], ["account", "pettycash"]]
-DEPS_WITHDRAWAL_COMPANY = [["account", "bank"], ["account", "pettycash"]]
+DEPS_WITHDRAWAL_COMPANY = [["account", "cash_addition_bank"], ["account", "pettycash"]]
 SYSTEM_ACCOUNT_CODES = {"497"}
 #: Expenses go in batches of five with a short pause between, as Flask sends them.
 EXPENSE_BATCH = 5
@@ -60,6 +65,8 @@ class Run:
     org: str
     currency: str | None
     pfr: PublishFailureReason = field(default_factory=PublishFailureReason)
+    #: ``XERO_CURRENCY`` refined once per run (``errors.currency_refusal``), on the first currency refusal.
+    currency_sentence: str | None = None
 
 
 def _amount(value) -> float:
@@ -90,6 +97,10 @@ def _contact_id(run: Run, contact) -> tuple[str | None, str]:
 
 def _module_error(run: Run, label: str, reason: str, meta: dict | None = None) -> None:
     meta = meta or {}
+    if reason == XERO_CURRENCY:
+        if run.currency_sentence is None:
+            run.currency_sentence = currency_refusal(run.access_token, run.org, run.currency, run.entity.id)
+        reason = run.currency_sentence
     run.pfr.add_module_error(label, reason, scope=meta.get("scope"), expense_id=meta.get("expense_id"),
                              deps=meta.get("deps"), failed_contact_id=meta.get("failed_contact_id"),
                              module=meta.get("module"))
@@ -227,7 +238,8 @@ def _invoice_call(run: Run, payload: dict, existing_id=None) -> requests.Respons
 
 
 def withdrawal(run: Run, report: Report, existing) -> tuple[int, int]:
-    """The cash added at the start: from the director (a transaction) or the company's bank (a transfer)."""
+    """The cash added at the start: from the director (a transaction) or the company's bank (a transfer
+    from the Cash Addition Bank Account, which may differ from the deposit's bank - 2026-12-21)."""
     day = report.transaction_date
     try:
         if report.cash_addition_type == "personal":
@@ -261,7 +273,7 @@ def withdrawal(run: Run, report: Report, existing) -> tuple[int, int]:
         if report.cash_addition_type == "company":
             made = bank_transfer(
                 run, report, day,
-                from_account=(account_for_role(run.entity.id, "bank") or {}).get("xero_account_id"),
+                from_account=(account_for_role(run.entity.id, "cash_addition_bank") or {}).get("xero_account_id"),
                 to_account=(account_for_role(run.entity.id, "pettycash") or {}).get("xero_account_id"),
                 amount=report.cash_addition, purpose="company", label="Withdrawal",
                 meta={"scope": "entity", "deps": DEPS_WITHDRAWAL_COMPANY, "module": "withdrawal_from"},
@@ -280,37 +292,14 @@ def withdrawal(run: Run, report: Report, existing) -> tuple[int, int]:
 
 def sales_lines(entity_id, report: Report) -> list[tuple[str, object, str | None]]:
     """The day's sales invoice lines, ``(label, amount, account code)``: Cash Sales against the Cash
-    Sales account code, then Electronic Payments and Delivery Sales each against its own (owner,
-    2026-11-17: "each sales should be tied"). Only a line with an amount; Electronic and Delivery
-    only once their code is chosen - with none yet they stay out, as before the codes existed. A
-    Non-cash company with no Delivery part counts its delivery methods as Electronic, as its report
-    does."""
-    from minty_db.models import ReportSale
-
-    from petty_cash.services.sales import sales_groups, sales_parts
-
-    lines = []
+    Sales account code, when it has an amount. Electronic Payments and Delivery Sales are not
+    published to Xero (the user, 2026-12-21), codes or not: their Account mapping codes are kept but
+    the publish does not read them (2026-11-17 to 2026-12-21 they were a line each). A republish of a
+    report sent with those lines updates the same invoice (same reference) without them."""
     cash = cents(report.cashsale_total)
-    if cash > 0:
-        lines.append(("Cash Sales", cash, (account_for_role(entity_id, "cash_sale") or {}).get("account_code")))
-    parts = sales_parts(entity_id)
-    folded = sales_groups(entity_id) == "non_cash" and not parts["delivery"]
-    totals = {"electronic": cents(0), "delivery": cents(0)}
-    for kind, amount in ReportSale.objects.filter(report_id=report.id).values_list("sale__type", "amount"):
-        kind = str(kind)
-        if kind == "delivery" and folded:
-            kind = "electronic"
-        if kind in totals:
-            totals[kind] += cents(amount)
-    for kind, label, role in (("electronic", "Electronic Payments", "electronic_sale"),
-                              ("delivery", "Delivery Sales", "delivery_sale")):
-        code = (account_for_role(entity_id, role) or {}).get("account_code")
-        if totals[kind] > 0 and code:
-            lines.append((label, totals[kind], code))
-        elif totals[kind] > 0:
-            logger.info("Publish: report %s has %s %s with no account code chosen - left off the invoice",
-                        report.id, totals[kind], label)
-    return lines
+    if cash <= 0:
+        return []
+    return [("Cash Sales", cash, (account_for_role(entity_id, "cash_sale") or {}).get("account_code"))]
 
 
 def cash_sales(run: Run, report: Report, lines, existing) -> tuple[int, int]:

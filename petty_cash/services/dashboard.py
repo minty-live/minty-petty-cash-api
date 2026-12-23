@@ -17,24 +17,33 @@ from datetime import UTC, datetime
 from django.db.models import Count, Min
 from minty_db.enums import ReportStatus
 from minty_db.models import CurrencyInfo, Entity, Report, User, UserEntity
+from minty_shared.django.staff import hidden_q
+from minty_shared.staff import is_staff
 
 from petty_cash.days import today
+from petty_cash.people import NAME_FIELDS, entity_subscriber, shown_first_name
 from petty_cash.services.reports import first_report_defaults, live_drafts
 from petty_cash.services.xero_settings import account_for_role, missing_slots
 
 
-def _first_names(user_ids) -> dict[str, str | None]:
+def _first_names(user_ids, viewer, subscriber) -> dict[str, str | None]:
+    """id -> first name as ``viewer`` may see it ("Minty Support" for Minty's team to a customer,
+    the entity's ``subscriber`` excepted)."""
     ids = {str(u) for u in user_ids if u}
     if not ids:
         return {}
     return {
-        str(u.id): (u.first_name or "").strip() or None
-        for u in User.objects.filter(id__in=ids).only("id", "first_name")
+        str(u.id): shown_first_name(viewer, u, subscriber=subscriber)
+        for u in User.objects.filter(id__in=ids).only(*NAME_FIELDS)
     }
 
 
-def dashboard_state(entity_id: str) -> dict:
+def dashboard_state(entity_id: str, viewer) -> dict:
+    """``viewer``: the request's own user row - names on the page are as they may see them.
+    ``subscriber`` (returned): the entity's subscriber id, read once for the page and handed to
+    ``member_count``."""
     entity_id = str(entity_id)
+    subscriber = entity_subscriber(entity_id)
     reports = Report.objects.filter(entity_id=entity_id)
 
     latest_report = reports.order_by("-transaction_date").first()
@@ -94,7 +103,9 @@ def dashboard_state(entity_id: str) -> dict:
         )
     )
     names = _first_names(
-        [r["created_by"] for r in published_rows] + ([latest_report.created_by] if latest_report else [])
+        [r["created_by"] for r in published_rows] + ([latest_report.created_by] if latest_report else []),
+        viewer,
+        subscriber,
     )
     published = {
         r["transaction_date"].isoformat(): {
@@ -133,9 +144,15 @@ def dashboard_state(entity_id: str) -> dict:
         "missing_settings_fields": missing,
         "server_today": today_iso,
         "currency_code": currency_code,
+        "subscriber": subscriber,
     }
 
 
-def member_count(entity_id: str) -> int:
-    """The company's approved members (the dashboard's "N users")."""
-    return UserEntity.objects.filter(entity_id=entity_id, approved=True).aggregate(n=Count("user_id"))["n"] or 0
+def member_count(entity_id: str, viewer, subscriber) -> int:
+    """The company's approved members (the dashboard's "N users"); Minty's team are not counted
+    for a customer ``viewer`` (owner, 2026-12-21), except the entity's ``subscriber`` id
+    (2026-12-22)."""
+    members = UserEntity.objects.filter(entity_id=entity_id, approved=True)
+    if not is_staff(viewer):
+        members = members.exclude(hidden_q("user__", subscriber=subscriber))
+    return members.aggregate(n=Count("user_id"))["n"] or 0

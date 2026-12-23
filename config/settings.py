@@ -3,6 +3,7 @@ from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
+from minty_shared.config import app_env
 from minty_shared.logctx import logging_config
 
 from config.dburl import database_url, parse_database_url
@@ -18,8 +19,9 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # service never mints one, and a mismatch 401s every request.
 _DEFAULT_SECRET_KEY = "change-me-in-production"
 SECRET_KEY = os.environ.get("SECRET_KEY", _DEFAULT_SECRET_KEY)
-# APP_ENV is ``development`` or ``production`` (the default); anything else is production.
-APP_ENV = os.environ.get("APP_ENV", "production").strip().lower()
+# APP_ENV: development (local only), staging (every hosted service that is not production) or
+# production (the default); anything else refuses to boot (the user, 2026-12-22). Debug is local only.
+APP_ENV = app_env()
 DEBUG = APP_ENV == "development"
 
 # Refuse to boot with the placeholder key outside development (the 2026-09-14 lesson: a
@@ -44,10 +46,16 @@ INSTALLED_APPS = [
 # `migrate` from ever touching them, and lets a SQLite test run build the tables from the models.
 MIGRATION_MODULES = {"minty_db": None}
 
+#: The ``service`` on this API's api_error / job_error rows in ui_event (minty_shared.django.ui_events).
+MINTY_UI_EVENT_SERVICE = "petty-cash-api"
+#: ui_event api_error rows (minty_shared.django.ui_events) belong to this module.
+MINTY_UI_EVENT_MODULE = "PETTY_CASH"
+
 MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
     "core.middleware.NoStoreMiddleware",
     "core.middleware.RequestLoggingMiddleware",
+    "minty_shared.django.ui_events.ApiErrorEventMiddleware",  # api_error rows in ui_event
     "django.middleware.common.CommonMiddleware",
 ]
 
@@ -86,7 +94,7 @@ CORS_ALLOWED_ORIGINS = [
 ]
 CORS_ALLOWED_ORIGIN_REGEXES = preview_origin_regexes(os.environ.get("PREVIEW_ORIGIN_REGEX"))
 CORS_ALLOW_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
-CORS_ALLOW_HEADERS = ["authorization", "content-type", "accept", "origin"]
+CORS_ALLOW_HEADERS = ["authorization", "content-type", "accept", "origin", "x-minty-session", "x-request-id"]
 CORS_EXPOSE_HEADERS = ["Content-Disposition"]
 
 # ---------------------------------------------------------------------------

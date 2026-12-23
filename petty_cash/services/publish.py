@@ -53,6 +53,7 @@ from minty_db.models import (
     XeroContactSync,
 )
 from minty_shared import logctx
+from minty_shared.django.ui_events import record_job_error
 
 from core.xero_tokens import XeroTokenUnavailable, xero_token
 from petty_cash.services.publish_reasons import latest_reason_items
@@ -156,7 +157,8 @@ def stale_matches(entity: Entity, report: Report, access_token: str | None = Non
     account_ids = set(ReportExpense.objects.filter(report_id=report.id).values_list("account_id", flat=True))
     row = EntityPettycashSettings.objects.filter(entity_id=entity.id).first()
     if row is not None:
-        account_ids |= {row.pettycash_account_id, row.bank_account_id, row.cash_sale_account_id,
+        account_ids |= {row.pettycash_account_id, row.bank_account_id, row.cash_addition_bank_account_id,
+                        row.cash_sale_account_id,
                         row.director_account_id, row.discrepancy_account_id, row.discrepancy_bank_account_id,
                         row.electronic_sale_account_id, row.delivery_sale_account_id}
     account_ids.discard(None)
@@ -274,31 +276,15 @@ def currency_mismatch(entity_id, access_token: str, org: str) -> str | None:
     minty = currency_code(entity_id)
     if not minty:
         return None
-    try:
-        response = client.get("Organisation", access_token, org)
-    except requests.RequestException as exc:
-        logger.warning("Publish: Xero unreachable reading the organisation's currency for company %s: %s",
-                       entity_id, exc)
+    found = client.organisation(access_token, org, entity_id)
+    if found is None:
         return None
-    if response.status_code != 200:
-        logger.warning("Publish: Xero answered %s reading the organisation's currency for company %s",
-                       response.status_code, entity_id)
-        return None
-    try:
-        found = (response.json() or {}).get("Organisations") or []
-        organisation = next((o for o in found if o.get("OrganisationID") == org), found[0] if found else {})
-    except (ValueError, AttributeError):
-        logger.warning("Publish: Xero's organisation answer was not JSON for company %s", entity_id)
-        return None
-    xero = str(organisation.get("BaseCurrency") or "").strip().upper()
-    if not xero:
-        logger.warning("Publish: Xero's organisation answer had no base currency for company %s", entity_id)
-        return None
+    xero, name = found
     if xero == minty.upper():
         return None
     logger.warning("Publish: company %s uses %s but its Xero organisation %s uses %s; refused", entity_id, minty,
                    org, xero)
-    return CURRENCY_MISMATCH.format(xero=xero, minty=minty, org=organisation.get("Name") or "your Xero organisation")
+    return CURRENCY_MISMATCH.format(xero=xero, minty=minty, org=name or "your Xero organisation")
 
 
 def sync_connection_status(entity: Entity, access_token: str) -> None:
@@ -454,6 +440,20 @@ def _finish(report_id, user_id, result: dict) -> None:
         report.save()
 
 
+#: The job_error rows of a publish (ui_event, 2026-12-22): errors readable from the database alone.
+PUBLISH_JOB = "xero_publish_report"
+
+
+class PublishIncomplete(Exception):
+    """Xero took some lines and refused others, or none (a job_error row's class; never raised). Its
+    message is counts only: Xero's reasons name suppliers and accounts and stay in the history."""
+
+    code = "XERO_PUBLISH_FAILED"
+
+    def __init__(self, result: dict):
+        super().__init__(f"{result.get('failed')} failed, {result.get('succeeded', 0)} published")
+
+
 def _in_background(*args) -> None:
     """The worker thread: its own database connection, closed when it ends."""
     close_old_connections()
@@ -477,12 +477,17 @@ def run_publish(entity_id, report_id, user_id, prior) -> None:
             reason = pub_err.XERO_AUTH_EXPIRED if unavailable.reconnect else "could not reach Xero, please try again"
             _finish(report_id, user_id, {"failed": 1, "succeeded": 0, "reasons": [reason],
                                          "reason_items": [{"text": reason}]})
+            record_job_error(PUBLISH_JOB, unavailable, entity_id=entity_id, user_id=user_id,
+                             error_code="XERO_RECONNECT" if unavailable.reconnect else "XERO_UNREACHABLE")
             return
         run = Run(entity=entity, access_token=token.access_token, org=str(token.xero_org_id or entity.xero_org_id),
                   currency=currency_code(entity_id))
         result = publish_report(run, report, _retry_filter(report, prior))
         _finish(report_id, user_id, result)
-    except Exception:
+        if result.get("failed", 1):
+            record_job_error(PUBLISH_JOB, PublishIncomplete(result), entity_id=entity_id, user_id=user_id)
+    except Exception as exc:
         logger.exception("Publish: the background publish failed for report %s", report_id)
+        record_job_error(PUBLISH_JOB, exc, entity_id=entity_id, user_id=user_id)
     finally:
         _unstick(report_id)
